@@ -6,7 +6,15 @@ sidebar:
   order: 20
 ---
 
-apm uses the GitHub API to resolve plugin versions and download archives. Without a token, requests are rate-limited to **60/hour** by IP. With a token: **5,000/hour**.
+apm uses the GitHub API to resolve plugin versions and download archives. Without a token, requests are rate-limited to **60/hour** by IP, which a handful of installs use up. With a token: **5,000/hour**.
+
+apm looks for a token in this order:
+
+1. `GITHUB_TOKEN`
+2. `GH_TOKEN`
+3. the [GitHub CLI](https://cli.github.com/) login, through `gh auth token --hostname github.com`
+
+If you already use `gh` and have run `gh auth login`, there is nothing to set up.
 
 ## Create a token
 

@@ -116,7 +116,9 @@ pinning, and `apm install` behave the same as for plugins.
 
 ## GitHub token
 
-Without a token: 60 API requests/hour. With one: 5,000.
+Without a token: 60 API requests/hour. With one: 5,000. apm uses
+`GITHUB_TOKEN`, else `GH_TOKEN`, else the GitHub CLI's login (`gh auth token`),
+so after `gh auth login` there is nothing to set.
 
 ```sh
 export GITHUB_TOKEN=ghp_...

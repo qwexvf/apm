@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/BurntSushi/toml"
 
@@ -31,9 +32,27 @@ type Locked struct {
 	CommitSHA   string `toml:"commit_sha"`
 	ResolvedURL string `toml:"resolved_url"`
 	Integrity   string `toml:"integrity"`
+	// Source describes where a plugin's files came from, as its marketplace
+	// entry says; empty in locks from apm 0.3, which installed every plugin
+	// from the root of its marketplace repo.
+	Source string `toml:"source,omitempty"`
+	// Subdir is the plugin's folder inside the repo at ResolvedURL.
+	Subdir string `toml:"subdir,omitempty"`
+	// SkillDirs is the skills list of the marketplace entry, relative to
+	// the plugin folder.
+	SkillDirs []string `toml:"skill_dirs,omitempty"`
 	// Extracted lists the skills and agents copied out of a plugin for a
 	// target without plugin support, relative to the tool folder.
 	Extracted []string `toml:"extracted,omitempty"`
+}
+
+// Repo returns the owner/repo of ResolvedURL, or "".
+func (l Locked) Repo() string {
+	r, ok := strings.CutPrefix(l.ResolvedURL, "https://github.com/")
+	if !ok {
+		return ""
+	}
+	return r
 }
 
 // Entries is a list of locked items with unique IDs.

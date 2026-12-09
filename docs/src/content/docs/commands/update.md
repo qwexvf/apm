@@ -29,6 +29,8 @@ apm update --yes
 | Flag | Description |
 |------|-------------|
 | `--dry-run` | Show available updates without downloading or modifying files |
+
+Before checking plugins, `apm update` pulls each marketplace involved, so a commit newly pinned by a marketplace is seen. An item that cannot be checked (network error, marketplace missing) is printed with `✗`, and the command exits with an error instead of reporting everything up to date.
 | `-y, --yes` | Skip confirmation prompt |
 
 ## Example output

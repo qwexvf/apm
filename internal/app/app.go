@@ -4,6 +4,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -32,6 +33,9 @@ type Options struct {
 	GH    GitHub
 	Out   io.Writer // progress; nil discards it
 	Warn  io.Writer // warnings; nil discards them
+	// SyncMarketplace clones or pulls a marketplace repo into dir; nil
+	// uses git.
+	SyncMarketplace func(ctx context.Context, repo, dir string) error
 }
 
 // App is one apm manifest and lock and the tool folder they apply to.
@@ -45,10 +49,12 @@ type App struct {
 	HasManifest bool
 	Lock        *config.Lock
 
-	gh   GitHub
-	out  io.Writer
-	warn io.Writer
-	inst *installer.Installer
+	gh        GitHub
+	out       io.Writer
+	warn      io.Writer
+	inst      *installer.Installer
+	syncMkt   func(ctx context.Context, repo, dir string) error
+	refreshed map[string]bool // marketplaces pulled in this run
 }
 
 // Open finds and loads the manifest and lock for the given options. A
@@ -59,7 +65,10 @@ func Open(o Options) (*App, error) {
 		o.Scope = target.User
 	}
 	out, warn := orDiscard(o.Out), orDiscard(o.Warn)
-	a := &App{Env: o.Env, Scope: o.Scope, gh: o.GH, out: out, warn: warn}
+	a := &App{Env: o.Env, Scope: o.Scope, gh: o.GH, out: out, warn: warn, syncMkt: o.SyncMarketplace, refreshed: map[string]bool{}}
+	if a.syncMkt == nil {
+		a.syncMkt = syncMarketplace
+	}
 
 	a.ManifestDir = manifestDir(o.Env, o.Scope, o.Tool)
 	m, err := config.LoadManifest(a.ManifestDir)

@@ -45,6 +45,7 @@ Keys are plugin IDs (`name@marketplace`). Values are [version constraints](/guid
 | Variable | Description |
 |----------|-------------|
 | `GITHUB_TOKEN` | Personal access token for GitHub API. Raises rate limit from 60 to 5,000 req/hour. Read scope only — `public_repo` is sufficient. |
+| `GH_TOKEN` | Used when `GITHUB_TOKEN` is not set. With neither, apm asks the GitHub CLI (`gh auth token`) |
 
 ## Claude Code files managed by apm
 

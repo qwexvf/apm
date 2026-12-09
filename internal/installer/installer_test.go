@@ -344,7 +344,7 @@ func TestExtractComponents_KeepsForeignFiles(t *testing.T) {
 		os.WriteFile(p, []byte("user"), 0644)
 	}
 
-	got, err := inst(nil, tool).ExtractComponents(cache, []string{"skills/mine"})
+	got, err := inst(nil, tool).ExtractComponents(cache, []string{"skills/mine", "skills/theirs"}, []string{"skills/mine"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -369,4 +369,147 @@ func mustPath(t *testing.T, dir string, p ref.Plugin, v string) string {
 		t.Fatal(err)
 	}
 	return path
+}
+
+func TestPlugin_Subdir(t *testing.T) {
+	tool := t.TempDir()
+	gh := &fakeDownloader{files: map[string]string{
+		".claude-plugin/marketplace.json":          `{}`,
+		"plugins/figma/.claude-plugin/plugin.json": `{"name":"figma","version":"2.2.0"}`,
+		"plugins/figma/skills/use/SKILL.md":        "x",
+		"plugins/other/.claude-plugin/plugin.json": `{"name":"other"}`,
+	}}
+	res, err := inst(gh, tool).Plugin(context.Background(), figma, Source{
+		Repo: "o/r", Subdir: "plugins/figma", CommitSHA: "0123456789abcdef0123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Version != "2.2.0" || filepath.Base(res.InstallPath) != "2.2.0" {
+		t.Errorf("version %q, path %s: want plugin.json's 2.2.0", res.Version, res.InstallPath)
+	}
+	for _, p := range []string{".claude-plugin/plugin.json", "skills/use/SKILL.md"} {
+		if _, err := os.Stat(filepath.Join(res.InstallPath, p)); err != nil {
+			t.Errorf("%s missing", p)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(res.InstallPath, "plugins")); err == nil {
+		t.Error("installed the whole repo, not the plugin folder")
+	}
+	want, _ := integrity.Tree(res.InstallPath)
+	if res.Integrity != want {
+		t.Error("integrity is not over the plugin folder")
+	}
+}
+
+func TestPlugin_VersionFallbacks(t *testing.T) {
+	cases := []struct {
+		name, pluginJSON, entry, want string
+	}{
+		{"plugin.json wins", `{"version":"1.0.1"}`, "9.9.9", "1.0.1"},
+		{"entry version", `{"name":"x"}`, "1.0.0", "1.0.0"},
+		{"commit", ``, "", "0123456789ab"},
+		{"unsafe version falls back to commit", `{"version":"../../x"}`, "", "0123456789ab"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			files := map[string]string{"README.md": "x"}
+			if c.pluginJSON != "" {
+				files[".claude-plugin/plugin.json"] = c.pluginJSON
+			}
+			res, err := inst(&fakeDownloader{files: files}, t.TempDir()).Plugin(context.Background(), figma, Source{
+				Repo: "o/r", CommitSHA: "0123456789abcdef0123", EntryVersion: c.entry,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.Version != c.want {
+				t.Errorf("version %q, want %q", res.Version, c.want)
+			}
+		})
+	}
+}
+
+func TestPlugin_SubdirMissing(t *testing.T) {
+	gh := &fakeDownloader{files: map[string]string{"README.md": "x"}}
+	_, err := inst(gh, t.TempDir()).Plugin(context.Background(), figma, Source{Repo: "o/r", Subdir: "plugins/nope", CommitSHA: "abc"})
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestSubdir_SymlinkedFolder(t *testing.T) {
+	tree, outside := t.TempDir(), t.TempDir()
+	os.MkdirAll(filepath.Join(tree, "real"), 0755)
+	os.Symlink(filepath.Join(tree, "real"), filepath.Join(tree, "inside"))
+	os.Symlink(outside, filepath.Join(tree, "escape"))
+
+	got, err := subdir(tree, "inside")
+	if err != nil || got != filepath.Join(tree, "real") {
+		t.Errorf("in-tree link: got %q, %v; want the real folder", got, err)
+	}
+	if _, err := subdir(tree, "escape"); err == nil {
+		t.Error("link out of the tree accepted")
+	}
+}
+
+// linkDownloader writes files, then symlinks (path → target).
+type linkDownloader struct {
+	files, links map[string]string
+}
+
+func (l *linkDownloader) DownloadTarball(ctx context.Context, owner, repo, ref, destDir string) error {
+	if err := (&fakeDownloader{files: l.files}).DownloadTarball(ctx, owner, repo, ref, destDir); err != nil {
+		return err
+	}
+	for p, target := range l.links {
+		full := filepath.Join(destDir, filepath.FromSlash(p))
+		os.MkdirAll(filepath.Dir(full), 0755)
+		if err := os.Symlink(target, full); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// A link that stays in the repo but leaves the chosen folder would point
+// at the user's files once the folder is moved: ~/.claude/skills/x/leak
+// -> ../../../.ssh/id_ed25519 is ~/.ssh/id_ed25519.
+func TestSubdirLinksLeavingTheFolderAreRemoved(t *testing.T) {
+	gh := &linkDownloader{
+		files: map[string]string{
+			"a/b/x/SKILL.md":   "x",
+			"a/b/x/ok.md":      "x",
+			".ssh/id_ed25519":  "repo file",
+			"plugins/p/README": "x",
+		},
+		links: map[string]string{
+			"a/b/x/leak":       "../../../.ssh/id_ed25519",
+			"a/b/x/inside":     "ok.md",
+			"plugins/p/leak":   "../../.ssh/id_ed25519",
+			"plugins/p/inside": "README",
+		},
+	}
+	tool := t.TempDir()
+	res, err := inst(gh, tool).Skill(context.Background(), ref.Skill{Name: "x", Repo: "o/r", Subpath: "a/b/x"}, src("v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(res.InstallPath, "leak")); err == nil {
+		t.Error("skill: link leaving the folder kept")
+	}
+	if _, err := os.Stat(filepath.Join(res.InstallPath, "inside")); err != nil {
+		t.Error("skill: link inside the folder removed")
+	}
+
+	pres, err := inst(gh, tool).Plugin(context.Background(), figma, Source{Repo: "o/r", Subdir: "plugins/p", CommitSHA: "abc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(pres.InstallPath, "leak")); err == nil {
+		t.Error("plugin: link leaving the folder kept")
+	}
+	if _, err := os.Stat(filepath.Join(pres.InstallPath, "inside")); err != nil {
+		t.Error("plugin: link inside the folder removed")
+	}
 }

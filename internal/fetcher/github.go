@@ -10,9 +10,11 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/go-github/v67/github"
 	"golang.org/x/oauth2"
@@ -24,19 +26,41 @@ type GitHub struct {
 	warn   io.Writer
 }
 
-// NewGitHub creates a GitHub client, using GITHUB_TOKEN if set. Archive
-// entries refused during extraction are reported to warn (nil discards).
+// NewGitHub creates a GitHub client, authenticated when a token is found
+// (see token). Archive entries refused during extraction are reported to
+// warn (nil discards).
 func NewGitHub(warn io.Writer) *GitHub {
 	if warn == nil {
 		warn = io.Discard
 	}
-	token := os.Getenv("GITHUB_TOKEN")
+	token := token()
 	var hc *http.Client
 	if token != "" {
 		ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
 		hc = oauth2.NewClient(context.Background(), ts)
 	}
 	return &GitHub{client: github.NewClient(hc), warn: warn}
+}
+
+// token returns GITHUB_TOKEN, else GH_TOKEN, else the gh CLI's login.
+// Without a token GitHub allows 60 API requests an hour, which a handful of
+// installs use up; most people with a GitHub account already have gh.
+func token() string {
+	for _, k := range []string{"GITHUB_TOKEN", "GH_TOKEN"} {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+	}
+	if _, err := exec.LookPath("gh"); err != nil {
+		return ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "gh", "auth", "token", "--hostname", "github.com").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 // ListTags returns all tag names for owner/repo.

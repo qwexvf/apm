@@ -6,16 +6,48 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
-// PluginMeta is the minimal plugin.json content under .claude-plugin/.
+// PluginMeta is the part of a plugin's .claude-plugin/plugin.json that
+// apm shows.
 type PluginMeta struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
-	Author      string `json:"author"`
+	Author      author `json:"author"`
 	Version     string `json:"version"`
+}
+
+// author is a plain string in older plugins and {"name": ...} in the
+// current schema; both decode to the name.
+type author string
+
+func (a *author) UnmarshalJSON(data []byte) error {
+	var s string
+	if json.Unmarshal(data, &s) == nil {
+		*a = author(s)
+		return nil
+	}
+	var o struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(data, &o); err != nil {
+		return err
+	}
+	*a = author(o.Name)
+	return nil
+}
+
+// manifest is .claude-plugin/marketplace.json, the marketplace's own list
+// of its plugins.
+type manifest struct {
+	Metadata struct {
+		PluginRoot string `json:"pluginRoot"`
+	} `json:"metadata"`
+	Plugins []Entry `json:"plugins"`
 }
 
 // ListEntry is one plugin available in a marketplace.
@@ -96,39 +128,70 @@ func (idx *Index) headSHA(ctx context.Context) string {
 	return strings.TrimSpace(string(out))
 }
 
-// ListPlugins returns all plugins in the marketplace.
-// Looks for directories containing .claude-plugin/plugin.json.
+// ListPlugins returns the plugins the marketplace offers, sorted by name.
+// It reads .claude-plugin/marketplace.json; only a marketplace without one
+// is scanned for plugin folders. The manifest is the source Claude Code
+// uses, and it also lists plugins whose files live in other repos.
 func (idx *Index) ListPlugins() ([]ListEntry, error) {
-	pluginsDir := filepath.Join(idx.LocalPath, "plugins")
-	entries, err := os.ReadDir(pluginsDir)
+	entries, err := idx.entries()
 	if err != nil {
-		// marketplace might have plugins at root level
-		pluginsDir = idx.LocalPath
-		entries, err = os.ReadDir(pluginsDir)
-		if err != nil {
+		return nil, err
+	}
+	result := make([]ListEntry, 0, len(entries))
+	for _, e := range entries {
+		result = append(result, ListEntry{
+			Name:        e.Name,
+			ID:          e.Name + "@" + idx.ID,
+			Description: e.Description,
+			Author:      string(e.Author),
+			Version:     e.Version,
+		})
+	}
+	slices.SortFunc(result, func(a, b ListEntry) int { return strings.Compare(a.Name, b.Name) })
+	return result, nil
+}
+
+func (idx *Index) readManifest() (*manifest, error) {
+	path := filepath.Join(idx.LocalPath, ".claude-plugin", "marketplace.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var m manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &m, nil
+}
+
+// scanPluginDirs finds folders holding .claude-plugin/plugin.json, under
+// plugins/ or else at the top level.
+func (idx *Index) scanPluginDirs() ([]Entry, error) {
+	sub := "plugins"
+	entries, err := os.ReadDir(filepath.Join(idx.LocalPath, sub))
+	if err != nil {
+		sub = ""
+		if entries, err = os.ReadDir(idx.LocalPath); err != nil {
 			return nil, fmt.Errorf("read marketplace dir: %w", err)
 		}
 	}
-
-	var result []ListEntry
+	var result []Entry
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		meta, err := readPluginMeta(filepath.Join(pluginsDir, e.Name()))
+		rel := path.Join(sub, e.Name())
+		meta, err := readPluginMeta(filepath.Join(idx.LocalPath, filepath.FromSlash(rel)))
 		if err != nil {
-			continue // skip dirs without plugin.json
+			continue
 		}
-		name := e.Name()
-		if meta.Name != "" {
-			name = meta.Name
+		name := meta.Name
+		if name == "" {
+			name = e.Name()
 		}
-		result = append(result, ListEntry{
-			Name:        name,
-			ID:          name + "@" + idx.ID,
-			Description: meta.Description,
-			Author:      meta.Author,
-			Version:     meta.Version,
+		result = append(result, Entry{
+			Name: name, Description: meta.Description, Author: meta.Author, Version: meta.Version,
+			Source: Source{Kind: KindPath, Path: rel},
 		})
 	}
 	return result, nil
@@ -146,19 +209,4 @@ func readPluginMeta(dir string) (*PluginMeta, error) {
 		return nil, err
 	}
 	return m, nil
-}
-
-// PluginDir returns the directory for a named plugin within the marketplace clone.
-func (idx *Index) PluginDir(name string) (string, error) {
-	// try plugins/<name> first
-	d := filepath.Join(idx.LocalPath, "plugins", name)
-	if _, err := os.Stat(d); err == nil {
-		return d, nil
-	}
-	// fallback: root level
-	d = filepath.Join(idx.LocalPath, name)
-	if _, err := os.Stat(d); err == nil {
-		return d, nil
-	}
-	return "", fmt.Errorf("plugin %q not found in marketplace %q", name, idx.ID)
 }

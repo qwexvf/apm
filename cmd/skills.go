@@ -16,6 +16,7 @@ import (
 	"github.com/qwexvf/apm/internal/claude"
 	"github.com/qwexvf/apm/internal/config"
 	"github.com/qwexvf/apm/internal/discover"
+	"github.com/qwexvf/apm/internal/marketplace"
 	"github.com/qwexvf/apm/internal/ref"
 	"github.com/qwexvf/apm/internal/target"
 )
@@ -141,15 +142,49 @@ func skillSources(env target.Env, disc config.DiscoverConfig) []discover.Source 
 	}
 
 	if reg, err := claude.LoadRegistry(claudeDir); err == nil {
+		listed := marketplaceSkills(claudeDir)
 		for _, id := range slices.Sorted(maps.Keys(reg.Plugins)) {
 			for _, e := range reg.Plugins[id] {
+				var dirs []string
+				for _, rel := range marketplace.SkillDirs(e.InstallPath, listed(id)) {
+					dirs = append(dirs, filepath.Join(e.InstallPath, filepath.FromSlash(rel)))
+				}
 				srcs = append(srcs, discover.Source{
-					Place: "plugin " + id, Dir: filepath.Join(e.InstallPath, "skills"), Plugin: true,
+					Place: "plugin " + id, Dir: e.InstallPath, Plugin: true, Skills: dirs,
 				})
 			}
 		}
 	}
 	return srcs
+}
+
+// marketplaceSkills returns a lookup of the skills list a plugin's
+// marketplace entry declares, read from the marketplace copies Claude Code
+// keeps. Nothing is fetched; an unknown plugin has no list.
+func marketplaceSkills(claudeDir string) func(id string) []string {
+	km, _ := claude.LoadKnownMarketplaces(claudeDir)
+	indexes := map[string]*marketplace.Index{}
+	return func(id string) []string {
+		p, err := ref.ParsePluginID(id)
+		if err != nil {
+			return nil
+		}
+		idx, ok := indexes[p.Marketplace]
+		if !ok {
+			if rec, found := km[p.Marketplace]; found && rec.InstallLocation != "" {
+				idx = marketplace.New(p.Marketplace, rec.Source.Repo, rec.InstallLocation)
+			}
+			indexes[p.Marketplace] = idx
+		}
+		if idx == nil {
+			return nil
+		}
+		e, err := idx.Entry(p.Name)
+		if err != nil {
+			return nil
+		}
+		return e.Skills
+	}
 }
 
 func printSkills(out io.Writer, skills []discover.Skill, collisions map[string][]discover.Skill, home string, expand bool) error {

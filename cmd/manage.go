@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 
 	"github.com/qwexvf/apm/internal/claude"
 	"github.com/qwexvf/apm/internal/config"
+	"github.com/qwexvf/apm/internal/resolver"
+	"github.com/qwexvf/apm/pkg/version"
 )
 
 func (r *root) initCmd() *cobra.Command {
@@ -113,12 +116,20 @@ func (r *root) updateCmd() *cobra.Command {
 			}
 			ctx, cancel := networkContext(cmd)
 			defer cancel()
-			updates, err := a.PlanUpdates(ctx, args)
+			updates, failed, err := a.PlanUpdates(ctx, args)
 			if err != nil {
 				return err
 			}
+			// each failure was printed as it happened
+			var checkErr error
+			if len(failed) > 0 {
+				checkErr = fmt.Errorf("%d item(s) could not be checked", len(failed))
+			}
 			out := cmd.OutOrStdout()
 			if len(updates) == 0 {
+				if checkErr != nil {
+					return checkErr
+				}
 				fmt.Fprintln(out, "all items up to date")
 				return nil
 			}
@@ -128,16 +139,16 @@ func (r *root) updateCmd() *cobra.Command {
 				if from == "" {
 					from = "(not installed)"
 				}
-				fmt.Fprintf(out, "  %s  %s → %s  (%s)\n", u.ID, from, u.To.Version, u.Constraint)
+				fmt.Fprintf(out, "  %s  %s → %s  (%s)\n", u.ID, from, describeTarget(u.To), u.Constraint)
 			}
 			if dryRun {
-				return nil
+				return checkErr
 			}
 			if !yes && !confirm(cmd, "\napply updates? [y/N]: ") {
 				fmt.Fprintln(out, "aborted")
-				return nil
+				return checkErr
 			}
-			return a.ApplyUpdates(ctx, updates)
+			return errors.Join(a.ApplyUpdates(ctx, updates), checkErr)
 		},
 	}
 	c.Flags().BoolVar(&dryRun, "dry-run", false, "show updates without applying")
@@ -217,6 +228,17 @@ func (r *root) pruneCmd() *cobra.Command {
 	}
 	c.Flags().BoolVarP(&force, "force", "f", false, "remove without confirmation")
 	return c
+}
+
+// describeTarget describes what an update resolved to. A plugin's installed version
+// is only known after download (it comes from its plugin.json), so this
+// names the tag or commit instead of guessing it.
+func describeTarget(r resolver.Result) string {
+	short := version.ShortSHA(r.CommitSHA)
+	if r.Version == short {
+		return "commit " + short
+	}
+	return "tag " + r.Version + " (" + short + ")"
 }
 
 // confirm asks a yes/no question on the command's input.

@@ -73,12 +73,15 @@ apm add graphify@qwexvf/dotfiles:.claude/skills/graphify@main
 **For plugins:**
 
 1. Parses `name@marketplace[@constraint]`
-2. Looks up the marketplace repo in `known_marketplaces.json` and `apm.toml`
-3. Fetches tags from GitHub, resolves the latest matching version
-4. Downloads and extracts to `~/.claude/plugins/cache/<marketplace>/<name>/<version>/`
-5. Updates `installed_plugins.json` and `settings.json` in Claude Code's config dir
-6. Appends to the `[plugins]` table in `apm.toml`
-7. Writes a pinned entry to `apm.lock`
+2. Reads the plugin's entry in the marketplace's `.claude-plugin/marketplace.json` (cloning the marketplace first if it is not on disk)
+3. Finds the files from the entry's `source`: a folder of the marketplace repo (`"./plugins/x"`), or another GitHub repo (`github`, `url`, `git-subdir`)
+4. Picks the commit: a `sha` pinned by the marketplace, else the constraint resolved against that repo's tags (or the entry's `ref` when the constraint is `*`)
+5. Downloads that commit and keeps only the plugin's folder, at `~/.claude/plugins/cache/<marketplace>/<name>/<version>/`, where `<version>` is named as Claude Code names it (see [lockfile](../../guides/lockfile/))
+6. Updates `installed_plugins.json` and `settings.json` in Claude Code's config dir
+7. Appends to the `[plugins]` table in `apm.toml`
+8. Writes a pinned entry to `apm.lock`
+
+A plugin whose marketplace pins a commit (`sha` in its source) only accepts the constraint `*`; another constraint is an error rather than silently ignored. Sources on hosts other than github.com, and the `npm`, `archive` and `command` source types, are not supported yet and fail with an error.
 
 **For skills:**
 
@@ -104,7 +107,7 @@ Repos without tags resolve to a commit SHA — that becomes the pinned version.
 > If no manifest exists yet, `apm add` creates one automatically before proceeding.
 
 > [!TIP]
-> Set `GITHUB_TOKEN` to avoid rate limiting when resolving versions.
+> apm needs a GitHub token to avoid rate limiting: `GITHUB_TOKEN`, `GH_TOKEN`, or a `gh auth login`. See [GitHub token](../../reference/github-token/).
 
 > [!TIP]
 > When a skill's `SKILL.md` isn't at the repo root, point `:subpath` at the directory that contains it. `apm` errors out with `no SKILL.md at <subpath>` if it can't find one.

@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -21,6 +22,7 @@ type fakeGH struct {
 	tags  []string
 	sha   string
 	files map[string]string
+	repos []string // owner/repo@ref of each download, in order
 }
 
 func (f *fakeGH) ListTags(context.Context, string, string) ([]string, error) { return f.tags, nil }
@@ -28,7 +30,8 @@ func (f *fakeGH) ResolveRef(context.Context, string, string, string) (string, er
 	return f.sha, nil
 }
 func (f *fakeGH) LatestCommitSHA(context.Context, string, string) (string, error) { return f.sha, nil }
-func (f *fakeGH) DownloadTarball(_ context.Context, _, _, _, destDir string) error {
+func (f *fakeGH) DownloadTarball(_ context.Context, owner, repo, ref, destDir string) error {
+	f.repos = append(f.repos, owner+"/"+repo+"@"+ref)
 	for rel, body := range f.files {
 		p := filepath.Join(destDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
@@ -46,19 +49,36 @@ type harness struct {
 	t   *testing.T
 	env target.Env
 	gh  *fakeGH
+	// catalogs maps a marketplace repo to its marketplace.json; the fake
+	// clone writes it, and a repo without one fails to clone.
+	catalogs map[string]string
 }
 
 func newHarness(t *testing.T, gh *fakeGH) *harness {
 	home := t.TempDir()
-	return &harness{t: t, gh: gh, env: target.Env{Home: home, ConfigDir: filepath.Join(home, ".config"), Cwd: t.TempDir()}}
+	return &harness{t: t, gh: gh, catalogs: map[string]string{},
+		env: target.Env{Home: home, ConfigDir: filepath.Join(home, ".config"), Cwd: t.TempDir()}}
+}
+
+func (h *harness) syncMarketplace(_ context.Context, repo, dir string) error {
+	catalog, ok := h.catalogs[repo]
+	if !ok {
+		return fmt.Errorf("clone %s: repository not found", repo)
+	}
+	p := filepath.Join(dir, ".claude-plugin", "marketplace.json")
+	if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(p, []byte(catalog), 0644)
 }
 
 // run executes apm with --local and the given arguments.
 func (h *harness) run(args ...string) (string, error) {
 	h.t.Helper()
 	root := NewRootCmd(Deps{
-		NewGitHub: func(io.Writer) app.GitHub { return h.gh },
-		Env:       func() (target.Env, error) { return h.env, nil },
+		NewGitHub:       func(io.Writer) app.GitHub { return h.gh },
+		Env:             func() (target.Env, error) { return h.env, nil },
+		SyncMarketplace: h.syncMarketplace,
 	})
 	var out bytes.Buffer
 	root.SetOut(&out)
@@ -111,17 +131,33 @@ func (h *harness) pluginPath(name, mkt, version string) string {
 	return p
 }
 
+// figmaGH serves a marketplace repo holding figma in plugins/figma.
 var figmaGH = func() *fakeGH {
 	return &fakeGH{
-		tags:  []string{"v2.1.0", "v2.0.0"},
-		sha:   "deadbeefcafe1234567890abcdef1234567890ab",
-		files: map[string]string{".claude-plugin/plugin.json": `{"name":"figma"}`},
+		tags: []string{"v2.1.0", "v2.0.0"},
+		sha:  "deadbeefcafe1234567890abcdef1234567890ab",
+		files: map[string]string{
+			".claude-plugin/marketplace.json":          `{}`,
+			"plugins/figma/.claude-plugin/plugin.json": `{"name":"figma","version":"2.1.0"}`,
+		},
 	}
+}
+
+const officialCatalog = `{"plugins": [
+  {"name": "figma", "source": "./plugins/figma"},
+  {"name": "alpha", "source": "./"},
+  {"name": "zeta", "source": "./"}
+]}`
+
+// official sets up a manifest with marketplace "official" at repo.
+func (h *harness) official(repo string) {
+	h.catalogs[repo] = officialCatalog
+	h.seedManifest("", map[string]string{"official": repo})
 }
 
 func TestAddPlugin(t *testing.T) {
 	h := newHarness(t, figmaGH())
-	h.seedManifest("", map[string]string{"official": "anthropics/claude-plugins-official"})
+	h.official("anthropics/claude-plugins-official")
 	h.mustRun("add", "figma@official@^2.1.0")
 
 	m, _ := config.LoadManifest(h.env.Cwd)
@@ -129,10 +165,10 @@ func TestAddPlugin(t *testing.T) {
 		t.Errorf("manifest constraint = %q", m.Plugins["figma@official"])
 	}
 	locked := h.lock().Plugins.Get("figma@official")
-	if locked == nil || locked.CommitSHA != h.gh.sha || locked.Version != "v2.1.0" {
+	if locked == nil || locked.CommitSHA != h.gh.sha || locked.Version != "2.1.0" {
 		t.Fatalf("lock entry = %+v", locked)
 	}
-	if _, err := os.Stat(filepath.Join(h.pluginPath("figma", "official", "v2.1.0"), ".claude-plugin", "plugin.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(h.pluginPath("figma", "official", "2.1.0"), ".claude-plugin", "plugin.json")); err != nil {
 		t.Errorf("plugin not installed: %v", err)
 	}
 	reg, _ := claude.LoadRegistry(h.claudeDir())
@@ -155,7 +191,7 @@ func TestAddPlugin_UnknownMarketplace(t *testing.T) {
 
 func TestAdd_RejectsTraversal(t *testing.T) {
 	h := newHarness(t, &fakeGH{sha: "abc", files: map[string]string{"SKILL.md": "x"}})
-	h.seedManifest("", map[string]string{"official": "o/r"})
+	h.official("o/r")
 	for _, arg := range []string{"../../../.ssh@o/r", "x@../../..", "s@o/r:../../etc"} {
 		if _, err := h.run("add", arg); err == nil {
 			t.Errorf("add %q accepted", arg)
@@ -197,6 +233,7 @@ func TestAddPlugin_OpenCodeExtractsComponents(t *testing.T) {
 			"agents/myagent.md":       "---\nname: myagent\n---",
 		},
 	})
+	h.catalogs["test/repo"] = `{"plugins": [{"name": "myplug", "source": "./"}]}`
 	h.seedManifest("opencode", map[string]string{"myplug": "test/repo"})
 	h.mustRun("add", "myplug@myplug@^1.0.0")
 
@@ -218,7 +255,7 @@ func TestAddPlugin_OpenCodeExtractsComponents(t *testing.T) {
 
 func TestRemovePlugin(t *testing.T) {
 	h := newHarness(t, figmaGH())
-	h.seedManifest("", map[string]string{"official": "anthropics/claude-plugins-official"})
+	h.official("anthropics/claude-plugins-official")
 	h.mustRun("add", "figma@official@^2.1.0")
 	h.mustRun("remove", "figma@official")
 
@@ -229,7 +266,7 @@ func TestRemovePlugin(t *testing.T) {
 	if h.lock().Plugins.Get("figma@official") != nil {
 		t.Error("plugin still in lockfile")
 	}
-	if _, err := os.Stat(h.pluginPath("figma", "official", "v2.1.0")); err == nil {
+	if _, err := os.Stat(h.pluginPath("figma", "official", "2.1.0")); err == nil {
 		t.Error("install dir still exists")
 	}
 }
@@ -271,11 +308,14 @@ func TestRemoveSkill(t *testing.T) {
 
 func TestLockThenInstall(t *testing.T) {
 	h := newHarness(t, &fakeGH{
-		tags:  []string{"v2.1.0"},
-		sha:   "deadbeef",
-		files: map[string]string{".claude-plugin/plugin.json": `{}`, "SKILL.md": "x"},
+		tags: []string{"v2.1.0"},
+		sha:  "deadbeef",
+		files: map[string]string{
+			"plugins/figma/.claude-plugin/plugin.json": `{"version":"2.1.0"}`,
+			"SKILL.md": "x",
+		},
 	})
-	h.seedManifest("", map[string]string{"official": "anthropics/claude-plugins-official"})
+	h.official("anthropics/claude-plugins-official")
 	m, _ := config.LoadManifest(h.env.Cwd)
 	m.AddPlugin("figma@official", "^2.0.0")
 	m.AddSkill("frontend@vercel-labs/skills", "*")
@@ -286,7 +326,7 @@ func TestLockThenInstall(t *testing.T) {
 		t.Fatal("not locked")
 	}
 	h.mustRun("install")
-	if _, err := os.Stat(filepath.Join(h.pluginPath("figma", "official", "v2.1.0"), ".claude-plugin", "plugin.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(h.pluginPath("figma", "official", "2.1.0"), ".claude-plugin", "plugin.json")); err != nil {
 		t.Error("plugin not installed from lockfile")
 	}
 	if _, err := os.Stat(filepath.Join(h.claudeDir(), "skills", "frontend", "SKILL.md")); err != nil {
@@ -316,10 +356,10 @@ func TestInstall_InvalidLockEntryTouchesNothing(t *testing.T) {
 
 func TestPrune_OnlyApmManaged(t *testing.T) {
 	h := newHarness(t, figmaGH())
-	h.seedManifest("", map[string]string{"official": "o/r"})
+	h.official("o/r")
 	h.mustRun("add", "figma@official@^2.1.0")
 
-	old := h.pluginPath("figma", "official", "v1.0.0")
+	old := h.pluginPath("figma", "official", "1.0.0")
 	foreign := filepath.Join(claude.CacheDir(h.claudeDir()), "other", "vercel", "0.45.1")
 	handSkill := filepath.Join(h.claudeDir(), "skills", "my-own-skill")
 	for _, d := range []string{old, foreign, handSkill} {
@@ -330,7 +370,7 @@ func TestPrune_OnlyApmManaged(t *testing.T) {
 	if _, err := os.Stat(old); err == nil {
 		t.Errorf("old version kept:\n%s", out)
 	}
-	for _, keep := range []string{foreign, handSkill, h.pluginPath("figma", "official", "v2.1.0")} {
+	for _, keep := range []string{foreign, handSkill, h.pluginPath("figma", "official", "2.1.0")} {
 		if _, err := os.Stat(keep); err != nil {
 			t.Errorf("%s was pruned", keep)
 		}
@@ -339,7 +379,7 @@ func TestPrune_OnlyApmManaged(t *testing.T) {
 
 func TestUpdate_DryRunListsSorted(t *testing.T) {
 	h := newHarness(t, figmaGH())
-	h.seedManifest("", map[string]string{"official": "o/r"})
+	h.official("o/r")
 	m, _ := config.LoadManifest(h.env.Cwd)
 	m.AddPlugin("zeta@official", "*")
 	m.AddPlugin("alpha@official", "*")
@@ -378,4 +418,170 @@ func TestPrune_EmptyStagingIsNotListed(t *testing.T) {
 	if out := h.mustRun("prune", "-f"); !strings.Contains(out, "nothing to prune") {
 		t.Errorf("prune after a clean install:\n%s", out)
 	}
+}
+
+const sha40 = "1111111111222222222233333333334444444444"
+
+func TestAddPlugin_GitSubdirFromOtherRepo(t *testing.T) {
+	gh := &fakeGH{sha: "ffff", files: map[string]string{
+		"plugins/cr/.claude-plugin/plugin.json": `{"name":"cr","version":"1.0.1"}`,
+		"plugins/cr/commands/review.md":         "x",
+		"README.md":                             "the whole repo",
+	}}
+	h := newHarness(t, gh)
+	h.catalogs["m/market"] = `{"plugins": [{"name": "cr", "source":
+	  {"source": "git-subdir", "url": "https://github.com/other/plugins.git", "path": "plugins/cr", "ref": "main", "sha": "` + sha40 + `"}}]}`
+	h.seedManifest("", map[string]string{"mkt": "m/market"})
+	h.mustRun("add", "cr@mkt")
+
+	if len(gh.repos) != 1 || gh.repos[0] != "other/plugins@"+sha40 {
+		t.Errorf("downloaded %v, want other/plugins at the marketplace's sha", gh.repos)
+	}
+	l := h.lock().Plugins.Get("cr@mkt")
+	if l == nil || l.Version != "1.0.1" || l.Subdir != "plugins/cr" || l.ResolvedURL != "https://github.com/other/plugins" || l.CommitSHA != sha40 {
+		t.Fatalf("lock = %+v", l)
+	}
+	dir := h.pluginPath("cr", "mkt", "1.0.1")
+	if _, err := os.Stat(filepath.Join(dir, "commands", "review.md")); err != nil {
+		t.Error("plugin files missing")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "README.md")); err == nil {
+		t.Error("installed the repo root instead of plugins/cr")
+	}
+
+	// install from the lock alone downloads nothing new
+	gh.repos = nil
+	os.RemoveAll(dir)
+	h.mustRun("install")
+	if len(gh.repos) != 1 || gh.repos[0] != "other/plugins@"+sha40 {
+		t.Errorf("install downloaded %v", gh.repos)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "commands", "review.md")); err != nil {
+		t.Error("install did not restore the plugin folder")
+	}
+}
+
+func TestAddPlugin_PinnedRejectsConstraint(t *testing.T) {
+	h := newHarness(t, &fakeGH{})
+	h.catalogs["m/market"] = `{"plugins": [{"name": "p", "source": {"source": "url", "url": "https://github.com/o/p.git", "sha": "` + sha40 + `"}}]}`
+	h.seedManifest("", map[string]string{"mkt": "m/market"})
+	if _, err := h.run("add", "p@mkt@^1.0.0"); err == nil || !strings.Contains(err.Error(), "pinned by its marketplace") {
+		t.Errorf("got %v", err)
+	}
+}
+
+func TestAddPlugin_URLWithoutSHAResolvesThatRepo(t *testing.T) {
+	gh := &fakeGH{tags: []string{"v7.0.2"}, sha: "abcabc", files: map[string]string{".claude-plugin/plugin.json": `{"version":"7.0.2"}`}}
+	h := newHarness(t, gh)
+	h.catalogs["obra/superpowers-marketplace"] = `{"plugins": [{"name": "superpowers", "source": {"source": "url", "url": "https://github.com/obra/superpowers.git"}}]}`
+	h.seedManifest("", map[string]string{"sp": "obra/superpowers-marketplace"})
+	h.mustRun("add", "superpowers@sp")
+	if len(gh.repos) != 1 || !strings.HasPrefix(gh.repos[0], "obra/superpowers@") {
+		t.Errorf("downloaded %v, want obra/superpowers", gh.repos)
+	}
+	if l := h.lock().Plugins.Get("superpowers@sp"); l == nil || l.Version != "7.0.2" {
+		t.Errorf("lock = %+v", l)
+	}
+}
+
+func TestAddPlugin_UnsupportedSource(t *testing.T) {
+	h := newHarness(t, &fakeGH{})
+	h.catalogs["m/market"] = `{"plugins": [
+	  {"name": "n", "source": {"source": "npm", "package": "x"}},
+	  {"name": "g", "source": {"source": "url", "url": "https://gitlab.com/o/r.git", "sha": "` + sha40 + `"}},
+	  {"name": "up", "source": "./../outside"}]}`
+	h.seedManifest("", map[string]string{"mkt": "m/market"})
+	for arg, want := range map[string]string{"n@mkt": "not supported", "g@mkt": "GitHub only", "up@mkt": "leaves the repository"} {
+		if _, err := h.run("add", arg); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("add %s: got %v, want %q", arg, err, want)
+		}
+	}
+}
+
+func TestInstall_RepairsLegacyWholeRepoLock(t *testing.T) {
+	h := newHarness(t, figmaGH())
+	h.official("o/r")
+	m, _ := config.LoadManifest(h.env.Cwd)
+	m.AddPlugin("figma@official", "*")
+	m.AddPlugin("alpha@official", "*")
+	m.Save(h.env.Cwd)
+	// what apm 0.3 wrote: the marketplace repo root, named by tag
+	os.WriteFile(filepath.Join(h.env.Cwd, config.LockFile), []byte(`[[plugin]]
+  id = "alpha@official"
+  version = "v2.1.0"
+  commit_sha = "`+h.gh.sha+`"
+  resolved_url = "https://github.com/o/r"
+  integrity = ""
+
+[[plugin]]
+  id = "figma@official"
+  version = "v2.1.0"
+  commit_sha = "`+h.gh.sha+`"
+  resolved_url = "https://github.com/o/r"
+  integrity = ""
+`), 0644)
+
+	out := h.mustRun("install")
+	if !strings.Contains(out, "figma@official was installed from the whole o/r repo") {
+		t.Errorf("no repair notice:\n%s", out)
+	}
+	f := h.lock().Plugins.Get("figma@official")
+	if f.Subdir != "plugins/figma" || f.Version != "2.1.0" || f.Source != "./plugins/figma" {
+		t.Errorf("figma lock = %+v", f)
+	}
+	// alpha's source is the repo root: same files, only the lock is completed
+	// the repo root has no plugin.json and the entry no version: Claude Code
+	// names the folder by the commit
+	a := h.lock().Plugins.Get("alpha@official")
+	if a.Version != "deadbeefcafe" || a.Source != "./" || a.Subdir != "" {
+		t.Errorf("alpha lock = %+v", a)
+	}
+	if strings.Contains(out, "alpha@official was installed") {
+		t.Errorf("root plugin reported as broken:\n%s", out)
+	}
+}
+
+func TestAddPlugin_OpenCodeHonorsSkillsList(t *testing.T) {
+	h := newHarness(t, &fakeGH{sha: "abc", files: map[string]string{
+		"skills/docx/SKILL.md":  "x",
+		"skills/other/SKILL.md": "x",
+	}})
+	h.catalogs["a/skills"] = `{"plugins": [{"name": "docs", "source": "./", "skills": ["./skills/docx"]}]}`
+	h.seedManifest("opencode", map[string]string{"as": "a/skills"})
+	h.mustRun("add", "docs@as")
+	if _, err := os.Stat(filepath.Join(h.env.Cwd, ".opencode", "skills", "docx", "SKILL.md")); err != nil {
+		t.Error("listed skill not extracted")
+	}
+	if _, err := os.Stat(filepath.Join(h.env.Cwd, ".opencode", "skills", "other")); err == nil {
+		t.Error("unlisted skill extracted")
+	}
+}
+
+func TestUpdate_FailedLookupIsAnError(t *testing.T) {
+	h := newHarness(t, figmaGH())
+	h.seedManifest("", map[string]string{"official": "not/cloneable"})
+	m, _ := config.LoadManifest(h.env.Cwd)
+	m.AddPlugin("figma@official", "*")
+	m.Save(h.env.Cwd)
+	out, err := h.run("update", "--dry-run")
+	if err == nil || !strings.Contains(err.Error(), "could not be checked") {
+		t.Errorf("got %v", err)
+	}
+	if strings.Contains(out, "up to date") {
+		t.Errorf("claimed up to date:\n%s", out)
+	}
+}
+
+func TestOpenCode_InstallAndUpdatePlugins(t *testing.T) {
+	h := newHarness(t, &fakeGH{tags: []string{"v1.0.0"}, sha: "abc", files: map[string]string{"skills/s/SKILL.md": "x"}})
+	h.catalogs["test/repo"] = `{"plugins": [{"name": "myplug", "source": "./"}]}`
+	h.seedManifest("opencode", map[string]string{"myplug": "test/repo"})
+	h.mustRun("add", "myplug@myplug")
+	os.RemoveAll(filepath.Join(h.env.Cwd, ".opencode"))
+	h.mustRun("install")
+	if _, err := os.Stat(filepath.Join(h.env.Cwd, ".opencode", "skills", "s", "SKILL.md")); err != nil {
+		t.Error("install did not restore the extracted skill")
+	}
+	h.mustRun("update", "--dry-run")
+	h.mustRun("lock")
 }

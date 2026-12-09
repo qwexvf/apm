@@ -25,6 +25,8 @@ const networkTimeout = 10 * time.Minute
 type Deps struct {
 	NewGitHub func(warn io.Writer) app.GitHub
 	Env       func() (target.Env, error)
+	// SyncMarketplace clones or pulls a marketplace; nil uses git.
+	SyncMarketplace func(ctx context.Context, repo, dir string) error
 }
 
 // DefaultDeps talks to GitHub and reads the real environment.
@@ -118,6 +120,8 @@ func (r *root) open(cmd *cobra.Command) (*app.App, error) {
 		GH:    r.deps.NewGitHub(cmd.ErrOrStderr()),
 		Out:   cmd.OutOrStdout(),
 		Warn:  cmd.ErrOrStderr(),
+
+		SyncMarketplace: r.deps.SyncMarketplace,
 	})
 }
 

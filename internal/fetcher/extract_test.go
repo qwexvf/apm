@@ -152,3 +152,34 @@ func TestExtract_RemovesDanglingSymlink(t *testing.T) {
 		t.Errorf("dangling link kept, skipped = %q", skipped)
 	}
 }
+
+func TestToken_EnvOrder(t *testing.T) {
+	t.Setenv("PATH", t.TempDir()) // no gh
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	if got := token(); got != "" {
+		t.Errorf("no token anywhere: got %q", got)
+	}
+	t.Setenv("GH_TOKEN", "b")
+	if got := token(); got != "b" {
+		t.Errorf("GH_TOKEN: got %q", got)
+	}
+	t.Setenv("GITHUB_TOKEN", "a")
+	if got := token(); got != "a" {
+		t.Errorf("GITHUB_TOKEN first: got %q", got)
+	}
+}
+
+func TestToken_FromGhCLI(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\n[ \"$1 $2 $3 $4\" = \"auth token --hostname github.com\" ] && echo from-gh\n"
+	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("GITHUB_TOKEN", "")
+	t.Setenv("GH_TOKEN", "")
+	if got := token(); got != "from-gh" {
+		t.Errorf("got %q, want the gh CLI's token", got)
+	}
+}

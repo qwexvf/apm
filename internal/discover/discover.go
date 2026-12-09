@@ -29,6 +29,9 @@ type Source struct {
 	Dir     string
 	Plugin  bool
 	Project bool // a repo's .claude/skills, loaded only inside that repo
+	// Skills, when set, are the only skill folders of the source (a
+	// plugin whose manifest lists them); Dir is not read.
+	Skills []string
 }
 
 // Skill is one skill folder found in a Source.
@@ -56,18 +59,15 @@ func Scan(sources []Source, managed []string) ([]Skill, error) {
 	var out []Skill
 	seen := map[string]bool{}
 	for _, src := range sources {
-		entries, err := os.ReadDir(src.Dir)
+		entries, err := sourceEntries(src)
 		if err != nil {
-			if os.IsNotExist(err) || os.IsPermission(err) {
-				continue
-			}
 			return nil, err
 		}
 		for _, e := range entries {
 			if strings.HasPrefix(e.Name(), ".") {
 				continue
 			}
-			p := filepath.Join(src.Dir, e.Name())
+			p := e.path
 			if seen[p] {
 				continue // the same folder reached through two sources
 			}
@@ -77,6 +77,37 @@ func Scan(sources []Source, managed []string) ([]Skill, error) {
 				out = append(out, s)
 			}
 		}
+	}
+	return out, nil
+}
+
+type entry struct {
+	fs.DirEntry
+	path string
+}
+
+// sourceEntries lists the candidate skill folders of a source. A missing
+// or unreadable folder has none.
+func sourceEntries(src Source) ([]entry, error) {
+	if src.Skills != nil {
+		var out []entry
+		for _, p := range src.Skills {
+			if info, err := os.Lstat(p); err == nil {
+				out = append(out, entry{fs.FileInfoToDirEntry(info), p})
+			}
+		}
+		return out, nil
+	}
+	des, err := os.ReadDir(src.Dir)
+	if err != nil {
+		if os.IsNotExist(err) || os.IsPermission(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	out := make([]entry, len(des))
+	for i, e := range des {
+		out[i] = entry{e, filepath.Join(src.Dir, e.Name())}
 	}
 	return out, nil
 }
