@@ -2,6 +2,8 @@ package config
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -171,5 +173,30 @@ func TestTargetOrDefault(t *testing.T) {
 	c.Target = "opencode"
 	if got := c.TargetOrDefault(); got != "opencode" {
 		t.Errorf("target = %q, want opencode", got)
+	}
+}
+
+func TestManifestDiscoverRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	m := NewManifest()
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(filepath.Join(dir, ManifestFile))
+	if strings.Contains(string(data), "discover") {
+		t.Errorf("empty discover section written:\n%s", data)
+	}
+
+	m.Discover.Paths = []string{"~/x/skills"}
+	m.Discover.ProjectRoots = []string{"~/projects"}
+	if err := m.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadManifest(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Discover.Paths) != 1 || got.Discover.ProjectRoots[0] != "~/projects" {
+		t.Errorf("discover not kept: %+v", got.Discover)
 	}
 }

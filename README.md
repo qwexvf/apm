@@ -50,6 +50,8 @@ go install github.com/qwexvf/apm@latest
 | `apm install` | Deterministic install from lockfile |
 | `apm update [plugin]` | Bump to latest matching constraint |
 | `apm list` | Show installed plugins and locked versions |
+| `apm skills` | Show every installed skill, including ones apm did not install |
+| `apm prune` | Remove unused cached versions of apm-managed plugins |
 | `apm search [query]` | Search marketplace |
 | `apm info <plugin>` | Plugin details, version, and install path |
 | `apm lock` | Regenerate lockfile from manifest |

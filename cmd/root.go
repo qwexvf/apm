@@ -59,6 +59,7 @@ func init() {
 		lockCmd,
 		syncCmd,
 		pruneCmd,
+		skillsCmd,
 		marketplaceCmd,
 		scaffoldCmd,
 	)

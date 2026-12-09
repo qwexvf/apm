@@ -21,6 +21,16 @@ type Manifest struct {
 	Plugins       map[string]string            `toml:"plugins"`
 	Skills        map[string]string            `toml:"skills,omitempty"`
 	Marketplaces  map[string]MarketplaceSource `toml:"marketplaces"`
+	Discover      DiscoverConfig               `toml:"discover,omitempty"`
+}
+
+// DiscoverConfig adds places for apm skills to search, on top of the tool
+// folders, plugins and the current project. A leading ~ means the home folder.
+type DiscoverConfig struct {
+	// Paths are extra folders that hold skills as <name>/SKILL.md.
+	Paths []string `toml:"paths,omitempty"`
+	// ProjectRoots are searched for <repo>/.claude/skills, a few levels deep.
+	ProjectRoots []string `toml:"project_roots,omitempty"`
 }
 
 type PluginManagerConfig struct {
