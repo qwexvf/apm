@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -90,5 +91,66 @@ func TestLoadRegistry_MissingFile(t *testing.T) {
 	}
 	if r.Plugins == nil {
 		t.Error("Plugins map should be initialized")
+	}
+}
+
+func TestRegistryKeepsUnknownKeys(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, registryFile)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	in := `{
+  "version": 2,
+  "futureTop": {"a": 1},
+  "plugins": {
+    "other@m": [{"scope": "user", "installPath": "/o", "version": "1.0.0",
+      "installedAt": "2026-07-27T06:23:39Z", "lastUpdated": "2026-11-10T19:15:50.617Z",
+      "isLocal": true}],
+    "mine@m": [{"scope": "user", "installPath": "/x", "version": "1.0.0", "futureEntry": "keep"}]
+  }
+}`
+	if err := os.WriteFile(path, []byte(in), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := LoadRegistry(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC)
+	r.Upsert("mine@m", InstallEntry{Scope: "user", InstallPath: "/y", Version: "2.0.0", InstalledAt: now})
+	r.Upsert("new@m", InstallEntry{Scope: "user", InstallPath: "/n", Version: "1.0.0"})
+	if err := r.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(data, &out); err != nil {
+		t.Fatal(err)
+	}
+	plugins := out["plugins"].(map[string]any)
+	other := plugins["other@m"].([]any)[0].(map[string]any)
+	mine := plugins["mine@m"].([]any)[0].(map[string]any)
+	fresh := plugins["new@m"].([]any)[0].(map[string]any)
+
+	if out["futureTop"] == nil {
+		t.Error("unknown top-level key dropped")
+	}
+	if other["lastUpdated"] != "2026-11-10T19:15:50.617Z" || other["isLocal"] != true {
+		t.Errorf("untouched entry changed: %v", other)
+	}
+	if mine["futureEntry"] != "keep" || mine["installPath"] != "/y" {
+		t.Errorf("upserted entry lost unknown key or update: %v", mine)
+	}
+	if mine["lastUpdated"] != "2026-12-09T00:00:00Z" {
+		t.Errorf("lastUpdated = %v, want install time", mine["lastUpdated"])
+	}
+	if _, ok := fresh["installedAt"]; ok {
+		t.Errorf("zero installedAt written: %v", fresh)
 	}
 }

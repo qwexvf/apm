@@ -17,10 +17,11 @@ apm install
 ## What it does
 
 1. Reads `apm.lock`
-2. For each plugin, checks if the install path already exists
-3. Skips plugins that are already cached (by path)
-4. Downloads missing plugins from GitHub
-5. Updates `installed_plugins.json` and `settings.json` in Claude Code
+2. For each plugin, reuses the cached install path if its files match the locked `integrity`
+3. Downloads missing or changed plugins and skills at the locked `commit_sha`, and fails if their files do not match `integrity`
+4. Updates `installed_plugins.json` and `settings.json` in Claude Code, keeping fields apm does not manage
+
+A plugin that Claude Code updated on its own is switched back to the locked version; `apm list` shows such plugins as `drift`.
 
 ## When to use
 
@@ -43,4 +44,4 @@ apm install
 | `--local` | Read from `./.claude/apm.lock` |
 
 > [!NOTE]
-> `apm install` never modifies `apm.toml` or `apm.lock`. Use `apm add` or `apm update` to change versions.
+> `apm install` never changes versions in `apm.toml` or `apm.lock`; use `apm add` or `apm update` for that. It does write `install_path` and upgrade legacy `sha256:` integrity values in `apm.lock`.

@@ -3,6 +3,7 @@ package claude
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,20 +12,96 @@ import (
 
 const registryFile = "plugins/installed_plugins.json"
 
-// Registry represents installed_plugins.json v2.
+// Registry represents installed_plugins.json v2. Claude Code owns this file,
+// so keys apm does not model are kept and written back unchanged.
 type Registry struct {
-	Version int                      `json:"version"`
-	Plugins map[string][]InstallEntry `json:"plugins"`
+	Version int
+	Plugins map[string][]InstallEntry
+	extra   map[string]json.RawMessage
 }
 
 // InstallEntry is one installation record for a plugin (one per scope).
 type InstallEntry struct {
-	Scope       string    `json:"scope"`
-	ProjectPath string    `json:"projectPath,omitempty"`
-	InstallPath string    `json:"installPath"`
-	Version     string    `json:"version"`
-	GitCommitSHA string   `json:"gitCommitSha,omitempty"`
-	InstalledAt time.Time `json:"installedAt,omitempty"`
+	Scope        string    `json:"scope"`
+	ProjectPath  string    `json:"projectPath,omitempty"`
+	InstallPath  string    `json:"installPath"`
+	Version      string    `json:"version"`
+	GitCommitSHA string    `json:"gitCommitSha,omitempty"`
+	InstalledAt  time.Time `json:"installedAt,omitzero"`
+	LastUpdated  time.Time `json:"lastUpdated,omitzero"`
+	extra        map[string]json.RawMessage
+}
+
+func (r *Registry) UnmarshalJSON(data []byte) error {
+	var known struct {
+		Version int                       `json:"version"`
+		Plugins map[string][]InstallEntry `json:"plugins"`
+	}
+	if err := json.Unmarshal(data, &known); err != nil {
+		return err
+	}
+	extra, err := unknownKeys(data, "version", "plugins")
+	if err != nil {
+		return err
+	}
+	r.Version, r.Plugins, r.extra = known.Version, known.Plugins, extra
+	return nil
+}
+
+func (r Registry) MarshalJSON() ([]byte, error) {
+	return withExtra(struct {
+		Version int                       `json:"version"`
+		Plugins map[string][]InstallEntry `json:"plugins"`
+	}{r.Version, r.Plugins}, r.extra)
+}
+
+type installEntryJSON InstallEntry
+
+func (e *InstallEntry) UnmarshalJSON(data []byte) error {
+	var known installEntryJSON
+	if err := json.Unmarshal(data, &known); err != nil {
+		return err
+	}
+	extra, err := unknownKeys(data, "scope", "projectPath", "installPath", "version", "gitCommitSha", "installedAt", "lastUpdated")
+	if err != nil {
+		return err
+	}
+	*e = InstallEntry(known)
+	e.extra = extra
+	return nil
+}
+
+func (e InstallEntry) MarshalJSON() ([]byte, error) {
+	return withExtra(installEntryJSON(e), e.extra)
+}
+
+// unknownKeys returns the keys of the JSON object data other than known.
+func unknownKeys(data []byte, known ...string) (map[string]json.RawMessage, error) {
+	all := map[string]json.RawMessage{}
+	if err := json.Unmarshal(data, &all); err != nil {
+		return nil, err
+	}
+	for _, k := range known {
+		delete(all, k)
+	}
+	if len(all) == 0 {
+		return nil, nil
+	}
+	return all, nil
+}
+
+// withExtra marshals v and adds the extra keys. Fields of v win on conflict.
+func withExtra(v any, extra map[string]json.RawMessage) ([]byte, error) {
+	data, err := json.Marshal(v)
+	if err != nil || len(extra) == 0 {
+		return data, err
+	}
+	merged := map[string]json.RawMessage{}
+	maps.Copy(merged, extra)
+	if err := json.Unmarshal(data, &merged); err != nil {
+		return nil, err
+	}
+	return json.Marshal(merged)
 }
 
 // LoadRegistry reads installed_plugins.json from claudeDir.
@@ -65,11 +142,19 @@ func (r *Registry) Save(claudeDir string) error {
 	return os.Rename(tmp, path)
 }
 
-// Upsert adds or replaces the user-scope entry for a plugin.
+// Upsert adds or replaces the entry for a plugin in e's scope. Keys apm does
+// not model are carried over from the replaced entry, and LastUpdated
+// defaults to InstalledAt.
 func (r *Registry) Upsert(id string, e InstallEntry) {
+	if e.LastUpdated.IsZero() {
+		e.LastUpdated = e.InstalledAt
+	}
 	entries := r.Plugins[id]
 	for i, existing := range entries {
 		if existing.Scope == e.Scope && existing.ProjectPath == e.ProjectPath {
+			if e.extra == nil {
+				e.extra = existing.extra
+			}
 			entries[i] = e
 			r.Plugins[id] = entries
 			return

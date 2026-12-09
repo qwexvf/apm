@@ -28,20 +28,20 @@ func (f *fakeGH) ResolveRef(_ context.Context, _, _, _ string) (string, error) {
 func (f *fakeGH) LatestCommitSHA(_ context.Context, _, _ string) (string, error) {
 	return f.sha, nil
 }
-func (f *fakeGH) DownloadTarball(_ context.Context, _, _, _, destDir string) (string, error) {
+func (f *fakeGH) DownloadTarball(_ context.Context, _, _, _, destDir string) error {
 	if err := os.MkdirAll(destDir, 0755); err != nil {
-		return "", err
+		return err
 	}
 	for rel, body := range f.files {
 		target := filepath.Join(destDir, filepath.FromSlash(rel))
 		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
-			return "", err
+			return err
 		}
 		if err := os.WriteFile(target, []byte(body), 0644); err != nil {
-			return "", err
+			return err
 		}
 	}
-	return "sha256:fake", nil
+	return nil
 }
 
 // setupLocalScope chdir's to a tmp dir, sets --local scope, swaps newGH to
@@ -229,8 +229,8 @@ func TestRunAddPlugin_OpenCodeTarget_Rejected(t *testing.T) {
 
 func TestRunAddPlugin_OpenCodeTarget_WithExtraction(t *testing.T) {
 	gh := &fakeGH{
-		tags:  []string{"v1.0.0"},
-		sha:   "aaabbbcccdddeeefff1112223334445556667778",
+		tags: []string{"v1.0.0"},
+		sha:  "aaabbbcccdddeeefff1112223334445556667778",
 		files: map[string]string{
 			"skills/myskill/SKILL.md": "---\nname: myskill\n---",
 			"agents/myagent.md":       "---\nname: myagent\n---",

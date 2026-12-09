@@ -88,15 +88,25 @@ var installCmd = &cobra.Command{
 				continue
 			}
 
-			result, err := installer.Install(ctx, gh, toolDir, marketplace, pluginName, repo, locked.Version)
+			for _, e := range reg.Get(locked.ID) {
+				if e.Scope == m.PluginManager.Scope && e.Version != locked.Version {
+					fmt.Printf("  note: %s is installed at %s outside apm; switching to locked %s\n", locked.ID, e.Version, locked.Version)
+				}
+			}
+
+			result, err := installer.Install(ctx, gh, toolDir, marketplace, pluginName, installer.Source{
+				Repo: repo, Version: locked.Version, CommitSHA: locked.CommitSHA, Integrity: locked.Integrity,
+			})
 			if err != nil {
 				failed = append(failed, locked.ID+": "+err.Error())
 				continue
 			}
 
-			// patch install path back into the lock if it was empty (e.g. written by apm lock)
-			if lock.Plugins[i].InstallPath != result.InstallPath {
+			// patch install path back into the lock if it was empty (e.g. written by apm lock),
+			// and replace a legacy tarball hash with the tree hash
+			if lock.Plugins[i].InstallPath != result.InstallPath || lock.Plugins[i].Integrity != result.Integrity {
 				lock.Plugins[i].InstallPath = result.InstallPath
+				lock.Plugins[i].Integrity = result.Integrity
 				lockDirty = true
 			}
 
@@ -108,7 +118,7 @@ var installCmd = &cobra.Command{
 				InstalledAt:  time.Now().UTC(),
 			})
 			settings.EnablePlugin(locked.ID, true)
-			if result.Integrity == "" {
+			if result.Cached {
 				fmt.Printf("✓ %s @ %s  (cached)\n", locked.ID, locked.Version)
 			} else {
 				fmt.Printf("✓ %s @ %s\n", locked.ID, locked.Version)
@@ -122,13 +132,16 @@ var installCmd = &cobra.Command{
 				failed = append(failed, locked.ID+": "+err.Error())
 				continue
 			}
-			result, err := installer.InstallSkill(ctx, gh, toolDir, skillName, repo, locked.Version, subpath)
+			result, err := installer.InstallSkill(ctx, gh, toolDir, skillName, subpath, installer.Source{
+				Repo: repo, Version: locked.Version, CommitSHA: locked.CommitSHA, Integrity: locked.Integrity,
+			})
 			if err != nil {
 				failed = append(failed, locked.ID+": "+err.Error())
 				continue
 			}
-			if lock.Skills[i].InstallPath != result.InstallPath {
+			if lock.Skills[i].InstallPath != result.InstallPath || lock.Skills[i].Integrity != result.Integrity {
 				lock.Skills[i].InstallPath = result.InstallPath
+				lock.Skills[i].Integrity = result.Integrity
 				lockDirty = true
 			}
 			fmt.Printf("✓ skill %s @ %s\n", locked.ID, locked.Version)

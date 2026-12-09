@@ -84,7 +84,7 @@ apm add graphify@qwexvf/dotfiles:.claude/skills/graphify@main
 
 1. Parses `name@owner/repo[:subpath][@constraint]`
 2. Resolves the constraint against the repo's tags (or a branch/commit SHA)
-3. Downloads the repo tarball, verifies `SKILL.md` exists at `:subpath` (or root)
+3. Downloads the repo tarball at the resolved commit, verifies `SKILL.md` exists at `:subpath` (or root)
 4. Moves the skill directory into `<claudeDir>/skills/<name>/`
 5. Appends to the `[skills]` table in `apm.toml`
 6. Writes a pinned entry (with integrity hash) to `apm.lock`

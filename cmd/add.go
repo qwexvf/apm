@@ -95,27 +95,28 @@ func runAddPlugin(arg string) error {
 	}
 	fmt.Printf("resolved: %s @ %s (%s)\n", id, res.Version, shortSHA(res.CommitSHA))
 
-	result, err := installer.Install(ctx, gh, toolDir, marketplace, pluginName, repo, res.Version)
+	existing := lock.Get(id)
+	src := installer.Source{Repo: repo, Version: res.Version, CommitSHA: res.CommitSHA}
+	if existing != nil && existing.CommitSHA == res.CommitSHA {
+		src.Integrity = existing.Integrity
+	}
+	result, err := installer.Install(ctx, gh, toolDir, marketplace, pluginName, src)
 	if err != nil {
 		return err
 	}
 
 	var extracted []string
 	if isOC {
-		extracted, err = installer.ExtractComponents(result.InstallPath, toolDir)
+		var owned []string
+		if existing != nil {
+			owned = existing.Extracted
+		}
+		extracted, err = installer.ExtractComponents(result.InstallPath, toolDir, owned)
 		if err != nil {
 			return fmt.Errorf("extract components: %w", err)
 		}
 		for _, p := range extracted {
 			fmt.Printf("  extracted %s\n", p)
-		}
-	}
-
-	// preserve existing integrity if installer skipped a cached directory
-	integrity := result.Integrity
-	if integrity == "" {
-		if existing := lock.Get(id); existing != nil {
-			integrity = existing.Integrity
 		}
 	}
 
@@ -131,7 +132,7 @@ func runAddPlugin(arg string) error {
 		CommitSHA:   res.CommitSHA,
 		ResolvedURL: "https://github.com/" + repo,
 		InstallPath: result.InstallPath,
-		Integrity:   integrity,
+		Integrity:   result.Integrity,
 		Extracted:   extracted,
 	})
 	if err := lock.Save(dir); err != nil {
@@ -204,16 +205,13 @@ func runAddSkill(arg string) error {
 	}
 	fmt.Printf("resolved: %s @ %s (%s)\n", id, res.Version, shortSHA(res.CommitSHA))
 
-	result, err := installer.InstallSkill(ctx, gh, toolDir, skillName, repo, res.Version, subpath)
+	src := installer.Source{Repo: repo, Version: res.Version, CommitSHA: res.CommitSHA}
+	if existing := lock.GetSkill(id); existing != nil && existing.CommitSHA == res.CommitSHA {
+		src.Integrity = existing.Integrity
+	}
+	result, err := installer.InstallSkill(ctx, gh, toolDir, skillName, subpath, src)
 	if err != nil {
 		return err
-	}
-
-	integrity := result.Integrity
-	if integrity == "" {
-		if existing := lock.GetSkill(id); existing != nil {
-			integrity = existing.Integrity
-		}
 	}
 
 	m.AddSkill(id, constraint)
@@ -227,7 +225,7 @@ func runAddSkill(arg string) error {
 		CommitSHA:   res.CommitSHA,
 		ResolvedURL: "https://github.com/" + repo,
 		InstallPath: result.InstallPath,
-		Integrity:   integrity,
+		Integrity:   result.Integrity,
 	})
 	if err := lock.Save(dir); err != nil {
 		return err

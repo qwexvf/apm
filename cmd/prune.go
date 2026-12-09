@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/spf13/cobra"
 
@@ -16,7 +17,7 @@ var pruneForce bool
 
 var pruneCmd = &cobra.Command{
 	Use:   "prune",
-	Short: "Remove cached plugin versions not referenced by any lockfile",
+	Short: "Remove unused cached versions of apm-managed plugins",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		dir := manifestDir()
 		m, err := config.LoadManifest(dir)
@@ -30,83 +31,15 @@ var pruneCmd = &cobra.Command{
 		}
 
 		toolDir := targetDir(m)
-		cacheDir := claude.CacheDir(toolDir)
-
-		// build set of referenced install paths
-		referenced := make(map[string]bool, len(lock.Plugins))
-		for _, p := range lock.Plugins {
-			if p.InstallPath != "" {
-				referenced[filepath.Clean(p.InstallPath)] = true
+		var reg *claude.Registry
+		if resolveTarget(m) == "claude" {
+			if reg, err = claude.LoadRegistry(toolDir); err != nil {
+				return err
 			}
 		}
-
-		// build set of skill names referenced in the lockfile
-		referencedSkills := make(map[string]bool, len(lock.Skills))
-		for _, s := range lock.Skills {
-			name, _, _, err := config.SplitSkillID(s.ID)
-			if err == nil {
-				referencedSkills[name] = true
-			}
-		}
-
-		// walk the cache and collect unreferenced version directories
-		// structure: <cacheDir>/<marketplace>/<plugin>/<version>/
-		var orphans []string
-		entries, err := os.ReadDir(cacheDir)
+		orphans, err := findOrphans(lock, toolDir, reg)
 		if err != nil {
-			if os.IsNotExist(err) {
-				fmt.Println("cache is empty")
-				return nil
-			}
 			return err
-		}
-		for _, mktEntry := range entries {
-			if !mktEntry.IsDir() {
-				continue
-			}
-			mktDir := filepath.Join(cacheDir, mktEntry.Name())
-			plugins, err := os.ReadDir(mktDir)
-			if err != nil {
-				continue
-			}
-			for _, pluginEntry := range plugins {
-				if !pluginEntry.IsDir() {
-					continue
-				}
-				pluginDir := filepath.Join(mktDir, pluginEntry.Name())
-				versions, err := os.ReadDir(pluginDir)
-				if err != nil {
-					continue
-				}
-				for _, vEntry := range versions {
-					if !vEntry.IsDir() {
-						continue
-					}
-					vPath := filepath.Clean(filepath.Join(pluginDir, vEntry.Name()))
-					if !referenced[vPath] {
-						orphans = append(orphans, vPath)
-					}
-				}
-			}
-		}
-
-		// orphan skills: dirs under <toolDir>/skills/ not referenced by lock.
-		// always includes the .staging dir if present.
-		skillsRoot := target.SkillsDir(toolDir)
-		if sentries, err := os.ReadDir(skillsRoot); err == nil {
-			for _, e := range sentries {
-				if !e.IsDir() {
-					continue
-				}
-				name := e.Name()
-				if name == ".staging" {
-					orphans = append(orphans, filepath.Clean(filepath.Join(skillsRoot, name)))
-					continue
-				}
-				if !referencedSkills[name] {
-					orphans = append(orphans, filepath.Clean(filepath.Join(skillsRoot, name)))
-				}
-			}
 		}
 
 		if len(orphans) == 0 {
@@ -142,6 +75,61 @@ var pruneCmd = &cobra.Command{
 		}
 		return nil
 	},
+}
+
+// findOrphans lists cached versions of apm-managed plugins that nothing
+// points at, plus apm's staging dirs. The cache and the skills dir are
+// shared with Claude Code and with skills the user wrote, so anything apm
+// did not install is out of scope, and so is every path Claude Code's
+// registry still uses. Skills are removed by apm remove, not here.
+func findOrphans(lock *config.Lock, toolDir string, reg *claude.Registry) ([]string, error) {
+	referenced := map[string]bool{}
+	managed := map[string]bool{}
+	for _, p := range lock.Plugins {
+		if p.InstallPath != "" {
+			referenced[filepath.Clean(p.InstallPath)] = true
+		}
+		if name, mkt, err := config.SplitID(p.ID); err == nil {
+			managed[filepath.Join(mkt, name)] = true
+		}
+	}
+	if reg != nil {
+		for _, entries := range reg.Plugins {
+			for _, e := range entries {
+				referenced[filepath.Clean(e.InstallPath)] = true
+			}
+		}
+	}
+
+	var orphans []string
+	cacheDir := claude.CacheDir(toolDir)
+	for key := range managed {
+		pluginDir := filepath.Join(cacheDir, key)
+		versions, err := os.ReadDir(pluginDir)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		for _, v := range versions {
+			vPath := filepath.Clean(filepath.Join(pluginDir, v.Name()))
+			if v.IsDir() && !referenced[vPath] {
+				orphans = append(orphans, vPath)
+			}
+		}
+	}
+
+	for _, staging := range []string{
+		filepath.Join(target.SkillsDir(toolDir), ".staging"),
+		filepath.Join(toolDir, "plugins", ".apm-staging"),
+	} {
+		if info, err := os.Lstat(staging); err == nil && info.IsDir() {
+			orphans = append(orphans, staging)
+		}
+	}
+	slices.Sort(orphans)
+	return orphans, nil
 }
 
 func dirSize(path string) int64 {

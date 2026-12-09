@@ -80,16 +80,16 @@ Skills live in their own `[skills]` table in `apm.toml`:
 ```
 
 Each gets a pinned entry in `apm.lock` with the resolved version, commit SHA,
-install path, and an integrity hash of the downloaded tarball:
+install path, and an integrity hash of the installed skill directory:
 
 ```toml
-[[skills]]
+[[skill]]
   id = "hallmark@Nutlope/hallmark:skills/hallmark"
   version = "aeb42fb354ff"
   commit_sha = "aeb42fb354ff4efa36ab475773a082315a3af2ce"
   resolved_url = "https://github.com/Nutlope/hallmark"
   install_path = "/home/you/.claude/skills/hallmark"
-  integrity = "sha256:006bfb8b..."
+  integrity = "tree-sha256:006bfb8b..."
 ```
 
 Commit `apm.toml` + `apm.lock`, and `apm install` reproduces the exact same

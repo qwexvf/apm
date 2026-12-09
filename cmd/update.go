@@ -234,19 +234,13 @@ var updateCmd = &cobra.Command{
 				return err
 			}
 
-			result, err := installer.Install(ctx, gh, toolDir, marketplace, pluginName, u.repo, u.newVersion)
+			result, err := installer.Install(ctx, gh, toolDir, marketplace, pluginName, installer.Source{
+				Repo: u.repo, Version: u.newVersion, CommitSHA: u.commitSHA,
+			})
 			if err != nil {
 				fmt.Printf("  ✗ %s: %v\n", u.id, err)
 				failed = append(failed, u.id+": "+err.Error())
 				continue
-			}
-
-			// preserve existing integrity if installer skipped a cached directory
-			integrity := result.Integrity
-			if integrity == "" {
-				if existing := lock.Get(u.id); existing != nil {
-					integrity = existing.Integrity
-				}
 			}
 
 			reg.Upsert(u.id, claude.InstallEntry{
@@ -263,23 +257,19 @@ var updateCmd = &cobra.Command{
 				CommitSHA:   u.commitSHA,
 				ResolvedURL: "https://github.com/" + u.repo,
 				InstallPath: result.InstallPath,
-				Integrity:   integrity,
+				Integrity:   result.Integrity,
 			})
 			fmt.Printf("  ✓ %s @ %s\n", u.id, u.newVersion)
 		}
 
 		for _, u := range skillUpdates {
-			result, err := installer.InstallSkill(ctx, gh, toolDir, u.skillName, u.repo, u.newVersion, u.subpath)
+			result, err := installer.InstallSkill(ctx, gh, toolDir, u.skillName, u.subpath, installer.Source{
+				Repo: u.repo, Version: u.newVersion, CommitSHA: u.commitSHA,
+			})
 			if err != nil {
 				fmt.Printf("  ✗ %s: %v\n", u.id, err)
 				failed = append(failed, u.id+": "+err.Error())
 				continue
-			}
-			integrity := result.Integrity
-			if integrity == "" {
-				if existing := lock.GetSkill(u.id); existing != nil {
-					integrity = existing.Integrity
-				}
 			}
 			lock.UpsertSkill(config.LockedSkill{
 				ID:          u.id,
@@ -287,7 +277,7 @@ var updateCmd = &cobra.Command{
 				CommitSHA:   u.commitSHA,
 				ResolvedURL: "https://github.com/" + u.repo,
 				InstallPath: result.InstallPath,
-				Integrity:   integrity,
+				Integrity:   result.Integrity,
 			})
 			fmt.Printf("  ✓ skill %s @ %s\n", u.id, u.newVersion)
 		}

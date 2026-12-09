@@ -80,6 +80,10 @@ var listCmd = &cobra.Command{
 					version = entries[0].Version
 					status = green("installed")
 					path = shorten(entries[0].InstallPath)
+					// another tool (Claude Code's own updater) changed it after apm locked it
+					if locked != nil && locked.Version != version {
+						status = orange("drift (lock " + locked.Version + ")")
+					}
 				} else if locked != nil {
 					version = locked.Version
 					installPath := locked.InstallPath
