@@ -3,7 +3,10 @@ package version
 import "testing"
 
 func TestClassify(t *testing.T) {
-	cases := []struct{ in string; want Kind }{
+	cases := []struct {
+		in   string
+		want Kind
+	}{
 		{"", KindLatest},
 		{"*", KindLatest},
 		{"latest", KindLatest},

@@ -3,52 +3,19 @@ package claude
 import (
 	"path/filepath"
 	"testing"
+
+	"github.com/qwexvf/apm/internal/ref"
 )
 
 func TestPluginInstallPath(t *testing.T) {
-	got := PluginInstallPath("/c", "official", "figma", "v2.1.0")
-	want := filepath.Join("/c", "plugins", "cache", "official", "figma", "v2.1.0")
-	if got != want {
-		t.Errorf("got %q want %q", got, want)
+	p := ref.Plugin{Name: "figma", Marketplace: "official"}
+	got, err := PluginInstallPath("/c", p, "v2.1.0")
+	if err != nil || got != filepath.FromSlash("/c/plugins/cache/official/figma/v2.1.0") {
+		t.Errorf("got %q %v", got, err)
 	}
-}
-
-func TestSkillInstallPath(t *testing.T) {
-	got := SkillInstallPath("/c", "frontend-design")
-	want := filepath.Join("/c", "skills", "frontend-design")
-	if got != want {
-		t.Errorf("got %q want %q", got, want)
-	}
-}
-
-func TestSkillsDir(t *testing.T) {
-	got := SkillsDir("/c")
-	want := filepath.Join("/c", "skills")
-	if got != want {
-		t.Errorf("got %q want %q", got, want)
-	}
-}
-
-func TestCacheDir(t *testing.T) {
-	got := CacheDir("/c")
-	want := filepath.Join("/c", "plugins", "cache")
-	if got != want {
-		t.Errorf("got %q want %q", got, want)
-	}
-}
-
-func TestMarketplaceCacheDir(t *testing.T) {
-	got := MarketplaceCacheDir("/c")
-	want := filepath.Join("/c", "plugins", "marketplaces")
-	if got != want {
-		t.Errorf("got %q want %q", got, want)
-	}
-}
-
-func TestDir_UserScope(t *testing.T) {
-	t.Setenv("HOME", "/h")
-	got := Dir("user")
-	if got != filepath.Join("/h", ".claude") {
-		t.Errorf("got %q", got)
+	for _, v := range []string{"..", "a/b", ""} {
+		if _, err := PluginInstallPath("/c", p, v); err == nil {
+			t.Errorf("version %q accepted", v)
+		}
 	}
 }

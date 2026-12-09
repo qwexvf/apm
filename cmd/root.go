@@ -1,147 +1,134 @@
+// Package cmd is apm's command line. Each command parses its arguments,
+// calls one app method and prints the outcome; the work is in internal/app.
 package cmd
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
 
-	"github.com/qwexvf/apm/internal/config"
+	"github.com/qwexvf/apm/internal/app"
+	"github.com/qwexvf/apm/internal/fetcher"
 	"github.com/qwexvf/apm/internal/target"
 )
 
-var (
-	globalScope  bool
-	localScope   bool
-	targetFlag   string
-	buildVersion = "dev"
-	buildCommit  = "none"
-	buildDate    = "unknown"
-)
+// networkTimeout bounds one command's GitHub traffic: resolving tags,
+// downloading tarballs and cloning marketplaces.
+const networkTimeout = 10 * time.Minute
 
-var rootCmd = &cobra.Command{
-	Use:     "apm",
-	Short:   "Claude Code Plugin Manager",
-	Long:    "apm manages Claude Code plugins with lockfile-based reproducible installs.",
-	Version: buildVersion,
+// Deps is what the commands take from outside the process; tests pass fakes.
+type Deps struct {
+	NewGitHub func(warn io.Writer) app.GitHub
+	Env       func() (target.Env, error)
 }
 
-// SetVersion is called from main with ldflags-injected values.
-func SetVersion(version, commit, date string) {
-	buildVersion = version
-	buildCommit = commit
-	buildDate = date
-	rootCmd.Version = version
-}
-
-func Execute() {
-	if err := rootCmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+// DefaultDeps talks to GitHub and reads the real environment.
+func DefaultDeps() Deps {
+	return Deps{
+		NewGitHub: func(warn io.Writer) app.GitHub { return fetcher.NewGitHub(warn) },
+		Env:       target.LoadEnv,
 	}
 }
 
-func init() {
-	rootCmd.PersistentFlags().BoolVar(&globalScope, "global", false, "operate on user-scope (~/.claude/ or ~/.config/opencode/)")
-	rootCmd.PersistentFlags().BoolVar(&localScope, "local", false, "operate on project-scope (.claude/ or .opencode/)")
-	rootCmd.PersistentFlags().StringVar(&targetFlag, "target", "", "target tool: claude (default) or opencode")
+// Execute runs apm and returns the process exit code.
+func Execute(version, commit, date string) int {
+	root := NewRootCmd(DefaultDeps())
+	root.Version = fmt.Sprintf("%s (%s, %s)", version, commit, date)
+	if err := root.Execute(); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		return 1
+	}
+	return 0
+}
 
-	rootCmd.AddCommand(
-		initCmd,
-		addCmd,
-		removeCmd,
-		installCmd,
-		updateCmd,
-		listCmd,
-		searchCmd,
-		infoCmd,
-		lockCmd,
-		syncCmd,
-		pruneCmd,
-		skillsCmd,
-		marketplaceCmd,
-		scaffoldCmd,
+// root holds the global flags and builds an app.App from them.
+type root struct {
+	deps   Deps
+	global bool
+	local  bool
+	tool   string
+}
+
+// NewRootCmd builds the full command tree. Each call returns fresh flag
+// state, so tests can run commands one after another.
+func NewRootCmd(deps Deps) *cobra.Command {
+	r := &root{deps: deps}
+	c := &cobra.Command{
+		Use:           "apm",
+		Short:         "Claude Code Plugin Manager",
+		Long:          "apm manages Claude Code plugins and skills with lockfile-based reproducible installs.",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+	}
+	f := c.PersistentFlags()
+	f.BoolVar(&r.global, "global", false, "operate on user-scope (~/.claude/ or ~/.config/opencode/)")
+	f.BoolVar(&r.local, "local", false, "operate on project-scope (.claude/ or .opencode/)")
+	f.StringVar(&r.tool, "target", "", "target tool: claude (default) or opencode")
+	c.MarkFlagsMutuallyExclusive("global", "local")
+
+	c.AddCommand(
+		r.initCmd(),
+		r.addCmd(),
+		r.removeCmd(),
+		r.installCmd(),
+		r.updateCmd(),
+		r.listCmd(),
+		r.skillsCmd(),
+		r.searchCmd(),
+		r.infoCmd(),
+		r.lockCmd(),
+		r.syncCmd(),
+		r.pruneCmd(),
+		r.marketplaceCmd(),
+		scaffoldCmd(),
 	)
+	return c
 }
 
-// resolveScope returns "user" or "local" based on flags.
-func resolveScope() string {
-	if localScope && globalScope {
-		fmt.Fprintln(os.Stderr, "error: --local and --global are mutually exclusive")
-		os.Exit(1)
+func (r *root) scope() target.Scope {
+	if r.local {
+		return target.Local
 	}
-	if localScope {
-		return "local"
-	}
-	return "user"
+	return target.User
 }
 
-// resolveTarget returns the effective target tool: the --target flag wins,
-// then the manifest's target, then "claude".
-func resolveTarget(m *config.Manifest) string {
-	t := targetFlag
-	if t == "" && m != nil {
-		t = m.PluginManager.TargetOrDefault()
+func (r *root) open(cmd *cobra.Command) (*app.App, error) {
+	if r.deps.Env == nil || r.deps.NewGitHub == nil {
+		return nil, errors.New("internal: command dependencies not set")
 	}
-	if t == "" {
-		t = target.Claude
+	env, err := r.deps.Env()
+	if err != nil {
+		return nil, err
 	}
-	if !target.Valid(t) {
-		fmt.Fprintf(os.Stderr, "error: invalid target %q (want %q or %q)\n", t, target.Claude, target.OpenCode)
-		os.Exit(1)
+	var tool target.Tool
+	if r.tool != "" {
+		if tool, err = target.ParseTool(r.tool); err != nil {
+			return nil, err
+		}
 	}
-	return t
+	return app.Open(app.Options{
+		Env:   env,
+		Scope: r.scope(),
+		Tool:  tool,
+		GH:    r.deps.NewGitHub(cmd.ErrOrStderr()),
+		Out:   cmd.OutOrStdout(),
+		Warn:  cmd.ErrOrStderr(),
+	})
 }
 
-// targetDir returns the config root for the manifest's target and scope,
-// e.g. ~/.claude, ./.claude, ~/.config/opencode, ./.opencode.
-func targetDir(m *config.Manifest) string {
-	return target.Dir(resolveTarget(m), m.PluginManager.Scope)
-}
-
-// requireClaude fails the command when the effective target is not claude.
-// Marketplace plugins, registry, and settings are Claude Code concepts;
-// only skills are portable to other targets.
-func requireClaude(m *config.Manifest, feature string) error {
-	if t := resolveTarget(m); t != target.Claude {
-		return fmt.Errorf("%s: not supported for target %q (claude-only); skills work with any target", feature, t)
+// requireManifest fails commands that only read when there is no apm.toml.
+func requireManifest(a *app.App) error {
+	if !a.HasManifest {
+		return errors.New("no manifest found: run apm init")
 	}
 	return nil
 }
 
-// manifestDir returns the directory where apm.toml lives based on scope.
-// For user scope it follows the --target flag (each tool has its own
-// manifest); without a flag it falls back to an existing opencode manifest
-// when no claude manifest is present. Local scope is always the project root.
-func manifestDir() string {
-	scope := resolveScope()
-	if scope == "local" {
-		cwd, err := os.Getwd()
-		if err != nil {
-			fmt.Fprintln(os.Stderr, "warning: cannot determine working directory:", err)
-			cwd = "."
-		}
-		return cwd
-	}
-	t := targetFlag
-	if t == "" {
-		t = target.Claude
-		claudeManifest := filepath.Join(target.Dir(target.Claude, scope), config.ManifestFile)
-		opencodeManifest := filepath.Join(target.Dir(target.OpenCode, scope), config.ManifestFile)
-		if _, err := os.Stat(claudeManifest); os.IsNotExist(err) {
-			if _, err := os.Stat(opencodeManifest); err == nil {
-				t = target.OpenCode
-			}
-		}
-	}
-	return target.Dir(t, scope)
-}
-
-// shortSHA returns the first 12 chars of a SHA, or the whole string if shorter.
-func shortSHA(sha string) string {
-	if len(sha) >= 12 {
-		return sha[:12]
-	}
-	return sha
+func networkContext(cmd *cobra.Command) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(cmd.Context(), networkTimeout)
 }

@@ -1,8 +1,12 @@
+// Package installer puts plugin and skill files on disk and takes them off
+// again. It knows nothing about manifests, locks or Claude Code's state
+// files; callers record what it did.
 package installer
 
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,12 +14,33 @@ import (
 
 	"github.com/qwexvf/apm/internal/claude"
 	"github.com/qwexvf/apm/internal/integrity"
+	"github.com/qwexvf/apm/internal/ref"
 	"github.com/qwexvf/apm/internal/target"
 )
 
-// Downloader fetches and extracts plugin archives.
+// Downloader fetches and extracts a GitHub tarball.
 type Downloader interface {
 	DownloadTarball(ctx context.Context, owner, repo, ref, destDir string) error
+}
+
+// Installer installs into one tool folder.
+type Installer struct {
+	GH      Downloader
+	ToolDir string
+	Log     io.Writer // progress; nil discards it
+	Warn    io.Writer // warnings; nil discards them
+}
+
+func (in *Installer) logf(format string, args ...any) {
+	if in.Log != nil {
+		fmt.Fprintf(in.Log, format, args...)
+	}
+}
+
+func (in *Installer) warnf(format string, args ...any) {
+	if in.Warn != nil {
+		fmt.Fprintf(in.Warn, "warning: "+format, args...)
+	}
 }
 
 // Result is returned after a successful install.
@@ -26,9 +51,9 @@ type Result struct {
 	Cached    bool
 }
 
-// Source pins what to install. Ref falls back to Version when CommitSHA is
-// empty (lock entries written before commits were used for downloads).
-// Integrity, when it is a tree hash, must match the installed tree.
+// Source pins what to install. Downloads use CommitSHA, falling back to
+// Version for lock entries that predate commit pinning. Integrity, when it
+// is a tree hash, must match the installed files.
 type Source struct {
 	Repo      string // owner/repo
 	Version   string
@@ -41,14 +66,6 @@ func (s Source) ref() string {
 		return s.CommitSHA
 	}
 	return s.Version
-}
-
-func (s Source) split() (owner, repo string, err error) {
-	owner, repo, ok := strings.Cut(s.Repo, "/")
-	if !ok || owner == "" || repo == "" {
-		return "", "", fmt.Errorf("invalid repo: %q", s.Repo)
-	}
-	return owner, repo, nil
 }
 
 // verify returns the tree hash of dir and fails when want is a tree hash
@@ -65,54 +82,108 @@ func verify(dir, want string) (string, error) {
 	return got, nil
 }
 
-// Install downloads and extracts a plugin to the cache directory. An existing
-// cache directory is reused when its content matches src.Integrity, or when
-// the lock has no tree hash to compare with.
-func Install(ctx context.Context, gh Downloader, claudeDir, marketplaceID, pluginName string, src Source) (*Result, error) {
-	owner, repoName, err := src.split()
+// PluginPath returns where a plugin version is installed.
+func (in *Installer) PluginPath(p ref.Plugin, version string) (string, error) {
+	return claude.PluginInstallPath(in.ToolDir, p, version)
+}
+
+// SkillPath returns where a skill is installed.
+func (in *Installer) SkillPath(s ref.Skill) string {
+	return filepath.Join(target.SkillsDir(in.ToolDir), s.Name)
+}
+
+// Plugin downloads and extracts a plugin to the cache. An existing cache
+// folder is reused when its content matches src.Integrity, or when the lock
+// has no tree hash to compare with.
+func (in *Installer) Plugin(ctx context.Context, p ref.Plugin, src Source) (*Result, error) {
+	installPath, err := in.PluginPath(p, src.Version)
 	if err != nil {
 		return nil, err
 	}
-
-	installPath := claude.PluginInstallPath(claudeDir, marketplaceID, pluginName, src.Version)
 
 	if _, err := os.Stat(installPath); err == nil {
 		sum, err := verify(installPath, src.Integrity)
 		if err == nil {
 			return &Result{InstallPath: installPath, Integrity: sum, Cached: true}, nil
 		}
-		fmt.Fprintf(os.Stderr, "  warning: cached %s@%s does not match the lock, reinstalling\n", pluginName, src.Version)
+		in.warnf("cached %s@%s does not match the lock, reinstalling\n", p, src.Version)
 	}
 
 	// Extract next to the cache, not inside it, so an interrupted run leaves
 	// nothing that looks like an installed version.
-	stagingRoot := filepath.Join(claudeDir, "plugins", ".apm-staging")
-	if err := os.MkdirAll(stagingRoot, 0755); err != nil {
-		return nil, fmt.Errorf("mkdir staging: %w", err)
-	}
-	staging, err := os.MkdirTemp(stagingRoot, pluginName+"-")
+	staging, cleanup, err := stagingDir(filepath.Join(in.ToolDir, "plugins", ".apm-staging"), p.Name)
 	if err != nil {
-		return nil, fmt.Errorf("create staging dir: %w", err)
+		return nil, err
 	}
-	defer os.RemoveAll(staging)
+	defer cleanup()
 
-	fmt.Printf("  downloading %s/%s @ %s...\n", owner, repoName, src.ref())
-	tree := filepath.Join(staging, "tree")
-	if err := gh.DownloadTarball(ctx, owner, repoName, src.ref(), tree); err != nil {
-		return nil, fmt.Errorf("install %s@%s: %w", pluginName, src.Version, err)
+	tree, err := in.download(ctx, src, staging)
+	if err != nil {
+		return nil, fmt.Errorf("install %s@%s: %w", p, src.Version, err)
 	}
 	sum, err := verify(tree, src.Integrity)
 	if err != nil {
-		return nil, fmt.Errorf("install %s@%s: %w", pluginName, src.Version, err)
+		return nil, fmt.Errorf("install %s@%s: %w", p, src.Version, err)
 	}
-
 	if err := os.MkdirAll(filepath.Dir(installPath), 0755); err != nil {
 		return nil, err
 	}
 	if err := replaceDir(tree, installPath, filepath.Join(staging, "old")); err != nil {
-		return nil, fmt.Errorf("install %s@%s: %w", pluginName, src.Version, err)
+		return nil, fmt.Errorf("install %s@%s: %w", p, src.Version, err)
 	}
 	return &Result{InstallPath: installPath, Integrity: sum}, nil
+}
+
+// Skill downloads a skill repo, takes s.Subpath (or the root) and places it
+// at <tool>/skills/<name>. Integrity covers the skill folder, not the repo.
+func (in *Installer) Skill(ctx context.Context, s ref.Skill, src Source) (*Result, error) {
+	staging, cleanup, err := stagingDir(filepath.Join(target.SkillsDir(in.ToolDir), ".staging"), s.Name)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+
+	tree, err := in.download(ctx, src, staging)
+	if err != nil {
+		return nil, fmt.Errorf("install skill %s@%s: %w", s.Name, src.Version, err)
+	}
+	dir := filepath.Join(tree, filepath.FromSlash(s.Subpath))
+	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+		return nil, fmt.Errorf("subpath %q is not a folder in %s@%s", s.Subpath, s.Repo, src.Version)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); err != nil {
+		return nil, fmt.Errorf("no SKILL.md at %q in %s@%s (set the subpath to the skill's folder)", s.Subpath, s.Repo, src.Version)
+	}
+	sum, err := verify(dir, src.Integrity)
+	if err != nil {
+		return nil, fmt.Errorf("install skill %s@%s: %w", s.Name, src.Version, err)
+	}
+	finalPath := in.SkillPath(s)
+	if err := replaceDir(dir, finalPath, filepath.Join(staging, "old")); err != nil {
+		return nil, fmt.Errorf("install skill %s: %w", s.Name, err)
+	}
+	return &Result{InstallPath: finalPath, Integrity: sum}, nil
+}
+
+func (in *Installer) download(ctx context.Context, src Source, staging string) (string, error) {
+	owner, repo, ok := strings.Cut(src.Repo, "/")
+	if !ok {
+		return "", fmt.Errorf("invalid repo %q", src.Repo)
+	}
+	in.logf("  downloading %s @ %s...\n", src.Repo, src.ref())
+	tree := filepath.Join(staging, "tree")
+	return tree, in.GH.DownloadTarball(ctx, owner, repo, src.ref(), tree)
+}
+
+func stagingDir(root, name string) (string, func(), error) {
+	if err := os.MkdirAll(root, 0755); err != nil {
+		return "", nil, fmt.Errorf("mkdir staging: %w", err)
+	}
+	dir, err := os.MkdirTemp(root, name+"-")
+	if err != nil {
+		return "", nil, fmt.Errorf("create staging dir: %w", err)
+	}
+	return dir, func() { os.RemoveAll(dir) }, nil
 }
 
 // replaceDir moves src to dst. An existing dst is moved to backup first and
@@ -136,67 +207,58 @@ func replaceDir(src, dst, backup string) error {
 	return nil
 }
 
-// ExtractComponents scans a plugin cache directory for skills (skills/*/SKILL.md)
-// and agents (agents/*.md) and copies them into the target tool's config layout.
-// owned lists the paths this plugin extracted before; any other existing
-// destination belongs to the user or another plugin and is left alone with
-// a warning. Returns the list of destination paths that were created.
-func ExtractComponents(cacheDir, targetDir string, owned []string) ([]string, error) {
+// ExtractComponents copies a plugin's skills (skills/*/SKILL.md) and agents
+// (agents/*.md) into the tool folder, for tools without plugin support.
+// Paths in and out are relative to the tool folder. owned lists what this
+// plugin extracted before; any other existing destination belongs to the
+// user or another plugin and is skipped with a warning.
+func (in *Installer) ExtractComponents(cacheDir string, owned []string) ([]string, error) {
 	var extracted []string
-	taken := func(dst string) bool {
-		if _, err := os.Lstat(dst); err != nil || slices.Contains(owned, dst) {
-			return false
+	place := func(rel string, copyFn func(dst string) error) error {
+		dst := filepath.Join(in.ToolDir, filepath.FromSlash(rel))
+		if _, err := os.Lstat(dst); err == nil && !slices.Contains(owned, rel) {
+			in.warnf("%s exists and was not installed by this plugin, skipping\n", dst)
+			return nil
 		}
-		fmt.Fprintf(os.Stderr, "  warning: %s exists and was not installed by this plugin, skipping\n", dst)
-		return true
+		if err := os.RemoveAll(dst); err != nil {
+			return err
+		}
+		if err := copyFn(dst); err != nil {
+			return err
+		}
+		extracted = append(extracted, rel)
+		return nil
 	}
 
-	skillsSrc := filepath.Join(cacheDir, "skills")
-	if entries, err := os.ReadDir(skillsSrc); err == nil {
+	if entries, err := os.ReadDir(filepath.Join(cacheDir, "skills")); err == nil {
 		for _, e := range entries {
-			if !e.IsDir() {
+			src := filepath.Join(cacheDir, "skills", e.Name())
+			if !e.IsDir() || ref.Segment("skill", e.Name()) != nil {
 				continue
 			}
-			src := filepath.Join(skillsSrc, e.Name())
 			if _, err := os.Stat(filepath.Join(src, "SKILL.md")); err != nil {
 				continue
 			}
-			dst := target.SkillInstallPath(targetDir, e.Name())
-			if taken(dst) {
-				continue
-			}
-			if err := os.RemoveAll(dst); err != nil {
+			if err := place("skills/"+e.Name(), func(dst string) error { return copyDir(src, dst) }); err != nil {
 				return extracted, err
 			}
-			if err := copyDir(src, dst); err != nil {
-				return extracted, err
-			}
-			extracted = append(extracted, dst)
 		}
 	}
 
-	agentsSrc := filepath.Join(cacheDir, "agents")
-	if entries, err := os.ReadDir(agentsSrc); err == nil {
-		agentsDst := filepath.Join(targetDir, "agent")
-		if err := os.MkdirAll(agentsDst, 0755); err != nil {
+	if entries, err := os.ReadDir(filepath.Join(cacheDir, "agents")); err == nil {
+		if err := os.MkdirAll(filepath.Join(in.ToolDir, "agent"), 0755); err != nil {
 			return extracted, err
 		}
 		for _, e := range entries {
-			if e.IsDir() || filepath.Ext(e.Name()) != ".md" {
+			if e.IsDir() || filepath.Ext(e.Name()) != ".md" || ref.Segment("agent", e.Name()) != nil {
 				continue
 			}
-			src := filepath.Join(agentsSrc, e.Name())
-			dst := filepath.Join(agentsDst, e.Name())
-			if taken(dst) {
-				continue
-			}
-			if err := copyFile(src, dst); err != nil {
+			src := filepath.Join(cacheDir, "agents", e.Name())
+			if err := place("agent/"+e.Name(), func(dst string) error { return copyFile(src, dst) }); err != nil {
 				return extracted, err
 			}
-			extracted = append(extracted, dst)
 		}
 	}
-
 	return extracted, nil
 }
 
@@ -215,10 +277,8 @@ func copyDir(src, dst string) error {
 			if err := copyDir(sp, dp); err != nil {
 				return err
 			}
-		} else {
-			if err := copyFile(sp, dp); err != nil {
-				return err
-			}
+		} else if err := copyFile(sp, dp); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -232,84 +292,13 @@ func copyFile(src, dst string) error {
 	return os.WriteFile(dst, data, 0644)
 }
 
-// Uninstall removes a directory tree (plugin cache dir or extracted component).
-func Uninstall(installPath string) error {
-	if installPath == "" {
-		return nil
+// RemoveWithin deletes p, which must lie strictly inside base. Install
+// paths come from names in the manifest and lock, which may come from a
+// cloned repo, so a path outside apm's own folders is refused, not deleted.
+func RemoveWithin(base, p string) error {
+	rel, err := filepath.Rel(base, p)
+	if err != nil || rel == "." || !filepath.IsLocal(rel) {
+		return fmt.Errorf("refusing to remove %s: not inside %s", p, base)
 	}
-	if _, err := os.Stat(installPath); os.IsNotExist(err) {
-		return nil
-	}
-	return os.RemoveAll(installPath)
-}
-
-// InstallSkill downloads a skill from src.Repo, optionally selects a subpath
-// within the extracted tree, and places it at <toolDir>/skills/<name>.
-// toolDir is the target tool's config root (e.g. ~/.claude, ~/.config/opencode).
-// subpath is a forward-slash relative path inside the repo (e.g. "skills/foo").
-// The destination dir must contain a SKILL.md after extraction. Integrity is
-// the tree hash of the skill directory, not of the whole repo.
-func InstallSkill(ctx context.Context, gh Downloader, toolDir, skillName, subpath string, src Source) (*Result, error) {
-	owner, repoName, err := src.split()
-	if err != nil {
-		return nil, err
-	}
-
-	if subpath != "" {
-		clean := filepath.ToSlash(filepath.Clean(subpath))
-		if strings.HasPrefix(clean, "..") || strings.Contains(clean, "/../") || filepath.IsAbs(clean) {
-			return nil, fmt.Errorf("invalid subpath %q: must be a relative path without ..", subpath)
-		}
-		subpath = clean
-	}
-
-	finalPath := target.SkillInstallPath(toolDir, skillName)
-
-	skillsRoot := target.SkillsDir(toolDir)
-	if err := os.MkdirAll(skillsRoot, 0755); err != nil {
-		return nil, fmt.Errorf("mkdir skills root: %w", err)
-	}
-	stagingRoot := filepath.Join(skillsRoot, ".staging")
-	if err := os.MkdirAll(stagingRoot, 0755); err != nil {
-		return nil, fmt.Errorf("mkdir staging: %w", err)
-	}
-
-	staging, err := os.MkdirTemp(stagingRoot, skillName+"-")
-	if err != nil {
-		return nil, fmt.Errorf("create staging dir: %w", err)
-	}
-	defer os.RemoveAll(staging)
-
-	fmt.Printf("  downloading %s/%s @ %s...\n", owner, repoName, src.ref())
-	tree := filepath.Join(staging, "tree")
-	if err := gh.DownloadTarball(ctx, owner, repoName, src.ref(), tree); err != nil {
-		return nil, fmt.Errorf("install skill %s@%s: %w", skillName, src.Version, err)
-	}
-
-	dir := tree
-	if subpath != "" {
-		dir = filepath.Join(tree, filepath.FromSlash(subpath))
-		info, err := os.Stat(dir)
-		if err != nil {
-			return nil, fmt.Errorf("subpath %q not found in %s/%s@%s", subpath, owner, repoName, src.Version)
-		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("subpath %q is not a directory", subpath)
-		}
-	}
-
-	if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); err != nil {
-		return nil, fmt.Errorf("no SKILL.md at %s (set subpath to the skill's directory)", subpath)
-	}
-
-	sum, err := verify(dir, src.Integrity)
-	if err != nil {
-		return nil, fmt.Errorf("install skill %s@%s: %w", skillName, src.Version, err)
-	}
-
-	if err := replaceDir(dir, finalPath, filepath.Join(staging, "old")); err != nil {
-		return nil, fmt.Errorf("install skill %s: %w", skillName, err)
-	}
-
-	return &Result{InstallPath: finalPath, Integrity: sum}, nil
+	return os.RemoveAll(p)
 }

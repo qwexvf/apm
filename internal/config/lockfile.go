@@ -1,44 +1,75 @@
 package config
 
 import (
+	"bytes"
+	"cmp"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/qwexvf/apm/internal/fsutil"
 )
 
 const LockFile = "apm.lock"
 
+// Lock is apm.lock. It is meant to be committed, so it holds nothing
+// specific to one machine: install paths are derived from the tool folder
+// and the entry's ID and version. Lock files written by apm 0.3 carry an
+// install_path key; it is ignored on read and dropped on the next save.
 type Lock struct {
-	Plugins []LockedPlugin `toml:"plugin"`
-	Skills  []LockedSkill  `toml:"skill,omitempty"`
+	Plugins Entries `toml:"plugin,omitempty"`
+	Skills  Entries `toml:"skill,omitempty"`
 }
 
-type LockedPlugin struct {
-	ID          string   `toml:"id"`
-	Version     string   `toml:"version"`
-	CommitSHA   string   `toml:"commit_sha"`
-	ResolvedURL string   `toml:"resolved_url"`
-	InstallPath string   `toml:"install_path"`
-	Integrity   string   `toml:"integrity"`
-	Extracted   []string `toml:"extracted,omitempty"` // opencode: extracted skill/agent paths
-}
-
-type LockedSkill struct {
-	ID          string `toml:"id"` // "<name>@<owner/repo>[:subpath]"
+// Locked pins one plugin or skill.
+type Locked struct {
+	ID          string `toml:"id"`
 	Version     string `toml:"version"`
 	CommitSHA   string `toml:"commit_sha"`
 	ResolvedURL string `toml:"resolved_url"`
-	InstallPath string `toml:"install_path"`
 	Integrity   string `toml:"integrity"`
+	// Extracted lists the skills and agents copied out of a plugin for a
+	// target without plugin support, relative to the tool folder.
+	Extracted []string `toml:"extracted,omitempty"`
+}
+
+// Entries is a list of locked items with unique IDs.
+type Entries []Locked
+
+// Get returns the entry for id, or nil.
+func (e Entries) Get(id string) *Locked {
+	for i := range e {
+		if e[i].ID == id {
+			return &e[i]
+		}
+	}
+	return nil
+}
+
+// Upsert adds x or replaces the entry with the same ID.
+func (e *Entries) Upsert(x Locked) {
+	if cur := e.Get(x.ID); cur != nil {
+		*cur = x
+		return
+	}
+	*e = append(*e, x)
+}
+
+// Remove deletes the entry for id and reports whether there was one.
+func (e *Entries) Remove(id string) bool {
+	n := len(*e)
+	*e = slices.DeleteFunc(*e, func(x Locked) bool { return x.ID == id })
+	return len(*e) != n
 }
 
 func NewLock() *Lock {
-	return &Lock{Plugins: []LockedPlugin{}, Skills: []LockedSkill{}}
+	return &Lock{Plugins: Entries{}, Skills: Entries{}}
 }
 
-// LoadLock reads apm.lock from dir.
+// LoadLock reads apm.lock from dir. A missing file is an empty lock.
 func LoadLock(dir string) (*Lock, error) {
 	path := filepath.Join(dir, LockFile)
 	data, err := os.ReadFile(path)
@@ -55,86 +86,15 @@ func LoadLock(dir string) (*Lock, error) {
 	return l, nil
 }
 
-// Save writes the lock to dir/apm.lock atomically.
+// Save writes the lock to dir/apm.lock with entries sorted by ID, so the
+// file only changes when its content does.
 func (l *Lock) Save(dir string) error {
-	path := filepath.Join(dir, LockFile)
-	tmp := path + ".tmp"
-	f, err := os.Create(tmp)
-	if err != nil {
+	byID := func(a, b Locked) int { return cmp.Compare(a.ID, b.ID) }
+	slices.SortFunc(l.Plugins, byID)
+	slices.SortFunc(l.Skills, byID)
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(l); err != nil {
 		return err
 	}
-	if err := toml.NewEncoder(f).Encode(l); err != nil {
-		f.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
-}
-
-// Get returns the locked entry for a plugin ID, or nil.
-func (l *Lock) Get(id string) *LockedPlugin {
-	for i := range l.Plugins {
-		if l.Plugins[i].ID == id {
-			return &l.Plugins[i]
-		}
-	}
-	return nil
-}
-
-// Upsert adds or replaces the locked entry for a plugin.
-func (l *Lock) Upsert(p LockedPlugin) {
-	for i := range l.Plugins {
-		if l.Plugins[i].ID == p.ID {
-			l.Plugins[i] = p
-			return
-		}
-	}
-	l.Plugins = append(l.Plugins, p)
-}
-
-// Remove deletes the locked entry for a plugin ID.
-func (l *Lock) Remove(id string) bool {
-	for i, p := range l.Plugins {
-		if p.ID == id {
-			l.Plugins = append(l.Plugins[:i], l.Plugins[i+1:]...)
-			return true
-		}
-	}
-	return false
-}
-
-// GetSkill returns the locked entry for a skill ID, or nil.
-func (l *Lock) GetSkill(id string) *LockedSkill {
-	for i := range l.Skills {
-		if l.Skills[i].ID == id {
-			return &l.Skills[i]
-		}
-	}
-	return nil
-}
-
-// UpsertSkill adds or replaces the locked entry for a skill.
-func (l *Lock) UpsertSkill(s LockedSkill) {
-	for i := range l.Skills {
-		if l.Skills[i].ID == s.ID {
-			l.Skills[i] = s
-			return
-		}
-	}
-	l.Skills = append(l.Skills, s)
-}
-
-// RemoveSkill deletes the locked entry for a skill ID.
-func (l *Lock) RemoveSkill(id string) bool {
-	for i, s := range l.Skills {
-		if s.ID == id {
-			l.Skills = append(l.Skills[:i], l.Skills[i+1:]...)
-			return true
-		}
-	}
-	return false
+	return fsutil.WriteAtomic(filepath.Join(dir, LockFile), buf.Bytes(), 0644)
 }

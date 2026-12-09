@@ -1,6 +1,10 @@
 package main
 
-import "github.com/qwexvf/apm/cmd"
+import (
+	"os"
+
+	"github.com/qwexvf/apm/cmd"
+)
 
 var (
 	version = "dev"
@@ -9,6 +13,5 @@ var (
 )
 
 func main() {
-	cmd.SetVersion(version, commit, date)
-	cmd.Execute()
+	os.Exit(cmd.Execute(version, commit, date))
 }

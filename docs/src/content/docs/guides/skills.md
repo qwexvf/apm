@@ -79,8 +79,8 @@ Skills live in their own `[skills]` table in `apm.toml`:
 "graphify@qwexvf/dotfiles:.claude/skills/graphify"          = "main"
 ```
 
-Each gets a pinned entry in `apm.lock` with the resolved version, commit SHA,
-install path, and an integrity hash of the installed skill directory:
+Each gets a pinned entry in `apm.lock` with the resolved version, commit SHA
+and an integrity hash of the installed skill directory:
 
 ```toml
 [[skill]]
@@ -88,7 +88,6 @@ install path, and an integrity hash of the installed skill directory:
   version = "aeb42fb354ff"
   commit_sha = "aeb42fb354ff4efa36ab475773a082315a3af2ce"
   resolved_url = "https://github.com/Nutlope/hallmark"
-  install_path = "/home/you/.claude/skills/hallmark"
   integrity = "tree-sha256:006bfb8b..."
 ```
 

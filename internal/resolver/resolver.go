@@ -32,60 +32,28 @@ func Resolve(ctx context.Context, gh TagResolver, repo, constraint string) (*Res
 	kind := version.Classify(constraint)
 
 	switch kind {
-	case version.KindSHA:
+	case version.KindSHA, version.KindBranch:
 		sha, err := gh.ResolveRef(ctx, owner, name, constraint)
 		if err != nil {
 			return nil, err
 		}
-		short := constraint
-		if len(sha) >= 12 {
-			short = sha[:12]
-		}
-		return &Result{Version: short, CommitSHA: sha}, nil
-
-	case version.KindBranch:
-		sha, err := gh.ResolveRef(ctx, owner, name, constraint)
-		if err != nil {
-			return nil, err
-		}
-		short := sha
-		if len(sha) >= 12 {
-			short = sha[:12]
-		}
-		return &Result{Version: short, CommitSHA: sha}, nil
+		return &Result{Version: version.ShortSHA(sha), CommitSHA: sha}, nil
 
 	case version.KindLatest:
+		// The newest semver tag, else the default branch. Non-semver tags
+		// are ignored: the tags API does not return them newest first.
 		tags, err := gh.ListTags(ctx, owner, name)
 		if err != nil {
 			return nil, err
 		}
-		if len(tags) > 0 {
-			// try semver tags first
-			best, err := version.LatestMatching("*", tags)
-			if err == nil {
-				sha, err := gh.ResolveRef(ctx, owner, name, best)
-				if err != nil {
-					return nil, err
-				}
-				return &Result{Version: best, CommitSHA: sha}, nil
-			}
-			// fall back to first tag
-			sha, err := gh.ResolveRef(ctx, owner, name, tags[0])
-			if err != nil {
-				return nil, err
-			}
-			return &Result{Version: tags[0], CommitSHA: sha}, nil
+		if best, err := version.LatestMatching("*", tags); err == nil {
+			return resolveTag(ctx, gh, owner, name, best)
 		}
-		// no tags: use HEAD
 		sha, err := gh.LatestCommitSHA(ctx, owner, name)
 		if err != nil {
 			return nil, err
 		}
-		short := sha
-		if len(sha) >= 12 {
-			short = sha[:12]
-		}
-		return &Result{Version: short, CommitSHA: sha}, nil
+		return &Result{Version: version.ShortSHA(sha), CommitSHA: sha}, nil
 
 	case version.KindSemver, version.KindConstraint:
 		tags, err := gh.ListTags(ctx, owner, name)
@@ -96,12 +64,16 @@ func Resolve(ctx context.Context, gh TagResolver, repo, constraint string) (*Res
 		if err != nil {
 			return nil, fmt.Errorf("no version matching %q in %s: %w", constraint, repo, err)
 		}
-		sha, err := gh.ResolveRef(ctx, owner, name, best)
-		if err != nil {
-			return nil, err
-		}
-		return &Result{Version: best, CommitSHA: sha}, nil
+		return resolveTag(ctx, gh, owner, name, best)
 	}
 
 	return nil, fmt.Errorf("unhandled version kind for %q", constraint)
+}
+
+func resolveTag(ctx context.Context, gh TagResolver, owner, name, tag string) (*Result, error) {
+	sha, err := gh.ResolveRef(ctx, owner, name, tag)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{Version: tag, CommitSHA: sha}, nil
 }

@@ -44,4 +44,4 @@ A plugin that Claude Code updated on its own is switched back to the locked vers
 | `--local` | Read from `./.claude/apm.lock` |
 
 > [!NOTE]
-> `apm install` never changes versions in `apm.toml` or `apm.lock`; use `apm add` or `apm update` for that. It does write `install_path` and upgrade legacy `sha256:` integrity values in `apm.lock`.
+> `apm install` never changes versions in `apm.toml` or `apm.lock`; use `apm add` or `apm update` for that. It does upgrade legacy `sha256:` integrity values in `apm.lock`.

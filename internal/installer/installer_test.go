@@ -9,6 +9,7 @@ import (
 
 	"github.com/qwexvf/apm/internal/claude"
 	"github.com/qwexvf/apm/internal/integrity"
+	"github.com/qwexvf/apm/internal/ref"
 )
 
 // fakeDownloader writes a pre-defined fixture tree into destDir instead of
@@ -44,6 +45,13 @@ func (f *fakeDownloader) DownloadTarball(_ context.Context, _, _, ref, destDir s
 
 func src(version string) Source { return Source{Repo: "owner/repo", Version: version} }
 
+func inst(gh Downloader, dir string) *Installer { return &Installer{GH: gh, ToolDir: dir} }
+
+var (
+	figma = ref.Plugin{Name: "figma", Marketplace: "official"}
+	foo   = ref.Skill{Name: "foo", Repo: "owner/repo"}
+)
+
 func TestInstallSkill_HappyPath_RepoRoot(t *testing.T) {
 	claudeDir := t.TempDir()
 	gh := &fakeDownloader{files: map[string]string{
@@ -51,7 +59,7 @@ func TestInstallSkill_HappyPath_RepoRoot(t *testing.T) {
 		"README.md": "# foo",
 	}}
 
-	res, err := InstallSkill(context.Background(), gh, claudeDir, "foo", "", src("v1.0.0"))
+	res, err := inst(gh, claudeDir).Skill(context.Background(), ref.Skill{Name: "foo", Repo: "owner/repo"}, src("v1.0.0"))
 	if err != nil {
 		t.Fatalf("InstallSkill: %v", err)
 	}
@@ -77,7 +85,7 @@ func TestInstallSkill_HappyPath_Subpath(t *testing.T) {
 		"README.md":           "# repo",
 	}}
 
-	res, err := InstallSkill(context.Background(), gh, claudeDir, "foo", "skills/foo", src("main"))
+	res, err := inst(gh, claudeDir).Skill(context.Background(), ref.Skill{Name: "foo", Repo: "owner/repo", Subpath: "skills/foo"}, src("main"))
 	if err != nil {
 		t.Fatalf("InstallSkill: %v", err)
 	}
@@ -90,16 +98,25 @@ func TestInstallSkill_HappyPath_Subpath(t *testing.T) {
 	}
 }
 
-func TestInstallSkill_RejectTraversalSubpath(t *testing.T) {
-	claudeDir := t.TempDir()
-	gh := &fakeDownloader{files: map[string]string{"SKILL.md": "x"}}
+func TestRemoveWithin(t *testing.T) {
+	base := t.TempDir()
+	inside := filepath.Join(base, "skills", "foo")
+	os.MkdirAll(inside, 0755)
+	outside := t.TempDir()
 
-	bad := []string{"../etc", "foo/../../etc", "/abs/path"}
-	for _, sp := range bad {
-		_, err := InstallSkill(context.Background(), gh, claudeDir, "foo", sp, src("v1"))
-		if err == nil {
-			t.Errorf("subpath %q: expected rejection, got nil", sp)
+	for _, p := range []string{outside, base, filepath.Join(base, "..")} {
+		if err := RemoveWithin(base, p); err == nil {
+			t.Errorf("RemoveWithin(%q) allowed", p)
 		}
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Error("outside folder was deleted")
+	}
+	if err := RemoveWithin(base, inside); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(inside); err == nil {
+		t.Error("inside folder not deleted")
 	}
 }
 
@@ -109,7 +126,7 @@ func TestInstallSkill_MissingSKILLMD(t *testing.T) {
 		"README.md": "no skill here",
 	}}
 
-	_, err := InstallSkill(context.Background(), gh, claudeDir, "foo", "", src("v1"))
+	_, err := inst(gh, claudeDir).Skill(context.Background(), ref.Skill{Name: "foo", Repo: "owner/repo"}, src("v1"))
 	if err == nil {
 		t.Fatal("expected error when SKILL.md absent")
 	}
@@ -123,7 +140,7 @@ func TestInstallSkill_SubpathNotFound(t *testing.T) {
 	claudeDir := t.TempDir()
 	gh := &fakeDownloader{files: map[string]string{"SKILL.md": "x"}}
 
-	_, err := InstallSkill(context.Background(), gh, claudeDir, "foo", "skills/nope", src("v1"))
+	_, err := inst(gh, claudeDir).Skill(context.Background(), ref.Skill{Name: "foo", Repo: "owner/repo", Subpath: "skills/nope"}, src("v1"))
 	if err == nil {
 		t.Fatal("expected error for missing subpath")
 	}
@@ -136,7 +153,7 @@ func TestInstall_Plugin_HappyPath(t *testing.T) {
 		"commands/foo.md":            "body",
 	}}
 
-	res, err := Install(context.Background(), gh, claudeDir, "official", "figma", Source{Repo: "anthropics/figma", Version: "v2.1.0"})
+	res, err := inst(gh, claudeDir).Plugin(context.Background(), ref.Plugin{Name: "figma", Marketplace: "official"}, Source{Repo: "anthropics/figma", Version: "v2.1.0"})
 	if err != nil {
 		t.Fatalf("Install: %v", err)
 	}
@@ -160,14 +177,14 @@ func TestInstall_Plugin_CachedSkip(t *testing.T) {
 	}}
 
 	s := Source{Repo: "anthropics/figma", Version: "v2.1.0"}
-	first, err := Install(context.Background(), gh, claudeDir, "official", "figma", s)
+	first, err := inst(gh, claudeDir).Plugin(context.Background(), ref.Plugin{Name: "figma", Marketplace: "official"}, s)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// second call with the recorded hash should skip the download
 	s.Integrity = first.Integrity
-	second, err := Install(context.Background(), gh, claudeDir, "official", "figma", s)
+	second, err := inst(gh, claudeDir).Plugin(context.Background(), ref.Plugin{Name: "figma", Marketplace: "official"}, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,28 +198,8 @@ func TestInstall_Plugin_CachedSkip(t *testing.T) {
 
 func TestInstall_Plugin_InvalidRepo(t *testing.T) {
 	gh := &fakeDownloader{files: map[string]string{".claude-plugin/plugin.json": "{}"}}
-	if _, err := Install(context.Background(), gh, t.TempDir(), "m", "p", Source{Repo: "nopath", Version: "v1"}); err == nil {
+	if _, err := inst(gh, t.TempDir()).Plugin(context.Background(), ref.Plugin{Name: "p", Marketplace: "m"}, Source{Repo: "nopath", Version: "v1"}); err == nil {
 		t.Error("expected error for repo without /")
-	}
-}
-
-func TestUninstall(t *testing.T) {
-	dir := t.TempDir()
-	target := filepath.Join(dir, "to-remove")
-	if err := os.MkdirAll(target, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := Uninstall(target); err != nil {
-		t.Errorf("Uninstall existing: %v", err)
-	}
-	if _, err := os.Stat(target); err == nil {
-		t.Error("Uninstall did not remove dir")
-	}
-	if err := Uninstall(target); err != nil {
-		t.Errorf("Uninstall missing path: %v", err)
-	}
-	if err := Uninstall(""); err != nil {
-		t.Errorf("Uninstall empty path: %v", err)
 	}
 }
 
@@ -219,7 +216,7 @@ func TestInstallSkill_OverwritesExisting(t *testing.T) {
 	gh := &fakeDownloader{files: map[string]string{
 		"SKILL.md": "fresh",
 	}}
-	if _, err := InstallSkill(context.Background(), gh, claudeDir, "foo", "", src("v2")); err != nil {
+	if _, err := inst(gh, claudeDir).Skill(context.Background(), ref.Skill{Name: "foo", Repo: "owner/repo"}, src("v2")); err != nil {
 		t.Fatalf("InstallSkill: %v", err)
 	}
 
@@ -235,10 +232,10 @@ func TestInstallSkill_OverwritesExisting(t *testing.T) {
 func TestInstall_DownloadsLockedCommitNotTag(t *testing.T) {
 	gh := &fakeDownloader{files: map[string]string{".claude-plugin/plugin.json": "{}"}}
 	s := Source{Repo: "o/r", Version: "v1.0.0", CommitSHA: "0123456789abcdef0123456789abcdef01234567"}
-	if _, err := Install(context.Background(), gh, t.TempDir(), "m", "p", s); err != nil {
+	if _, err := inst(gh, t.TempDir()).Plugin(context.Background(), ref.Plugin{Name: "p", Marketplace: "m"}, s); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := InstallSkill(context.Background(), &fakeDownloader{files: map[string]string{"SKILL.md": "x"}}, t.TempDir(), "s", "", s); err != nil {
+	if _, err := inst(&fakeDownloader{files: map[string]string{"SKILL.md": "x"}}, t.TempDir()).Skill(context.Background(), ref.Skill{Name: "s", Repo: "o/r"}, s); err != nil {
 		t.Fatal(err)
 	}
 	if len(gh.refs) != 1 || gh.refs[0] != s.CommitSHA {
@@ -250,16 +247,16 @@ func TestInstall_IntegrityMismatchFailsAndKeepsNothing(t *testing.T) {
 	claudeDir := t.TempDir()
 	gh := &fakeDownloader{files: map[string]string{".claude-plugin/plugin.json": "{}"}}
 	s := Source{Repo: "o/r", Version: "v1", Integrity: integrity.Prefix + "00"}
-	if _, err := Install(context.Background(), gh, claudeDir, "m", "p", s); err == nil {
+	if _, err := inst(gh, claudeDir).Plugin(context.Background(), ref.Plugin{Name: "p", Marketplace: "m"}, s); err == nil {
 		t.Fatal("expected integrity mismatch")
 	}
-	if _, err := os.Stat(claude.PluginInstallPath(claudeDir, "m", "p", "v1")); err == nil {
+	if _, err := os.Stat(mustPath(t, claudeDir, ref.Plugin{Name: "p", Marketplace: "m"}, "v1")); err == nil {
 		t.Error("mismatched content left at install path")
 	}
 
 	skillDir := t.TempDir()
 	sgh := &fakeDownloader{files: map[string]string{"SKILL.md": "x"}}
-	if _, err := InstallSkill(context.Background(), sgh, skillDir, "s", "", s); err == nil {
+	if _, err := inst(sgh, skillDir).Skill(context.Background(), ref.Skill{Name: "s", Repo: "owner/repo"}, s); err == nil {
 		t.Fatal("expected skill integrity mismatch")
 	}
 	if _, err := os.Stat(filepath.Join(skillDir, "skills", "s")); err == nil {
@@ -271,7 +268,7 @@ func TestInstall_ReplacesPartialCacheDir(t *testing.T) {
 	claudeDir := t.TempDir()
 	gh := &fakeDownloader{files: map[string]string{".claude-plugin/plugin.json": "{}", "commands/a.md": "a"}}
 	s := Source{Repo: "o/r", Version: "v1"}
-	first, err := Install(context.Background(), gh, claudeDir, "m", "p", s)
+	first, err := inst(gh, claudeDir).Plugin(context.Background(), ref.Plugin{Name: "p", Marketplace: "m"}, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,7 +278,7 @@ func TestInstall_ReplacesPartialCacheDir(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Integrity = first.Integrity
-	second, err := Install(context.Background(), gh, claudeDir, "m", "p", s)
+	second, err := inst(gh, claudeDir).Plugin(context.Background(), ref.Plugin{Name: "p", Marketplace: "m"}, s)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -299,7 +296,7 @@ func TestInstall_ReplacesPartialCacheDir(t *testing.T) {
 func TestInstall_LegacyHashIsReplacedNotChecked(t *testing.T) {
 	gh := &fakeDownloader{files: map[string]string{".claude-plugin/plugin.json": "{}"}}
 	s := Source{Repo: "o/r", Version: "v1", Integrity: "sha256:147da4ed"}
-	res, err := Install(context.Background(), gh, t.TempDir(), "m", "p", s)
+	res, err := inst(gh, t.TempDir()).Plugin(context.Background(), ref.Plugin{Name: "p", Marketplace: "m"}, s)
 	if err != nil {
 		t.Fatalf("legacy hash rejected: %v", err)
 	}
@@ -347,12 +344,12 @@ func TestExtractComponents_KeepsForeignFiles(t *testing.T) {
 		os.WriteFile(p, []byte("user"), 0644)
 	}
 
-	got, err := ExtractComponents(cache, tool, []string{mine})
+	got, err := inst(nil, tool).ExtractComponents(cache, []string{"skills/mine"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 1 || got[0] != mine {
-		t.Errorf("extracted %q, want only %q", got, mine)
+	if len(got) != 1 || got[0] != "skills/mine" {
+		t.Errorf("extracted %q, want only skills/mine", got)
 	}
 	if b, _ := os.ReadFile(filepath.Join(mine, "SKILL.md")); string(b) != "plugin" {
 		t.Error("owned skill not updated")
@@ -363,4 +360,13 @@ func TestExtractComponents_KeepsForeignFiles(t *testing.T) {
 	if b, _ := os.ReadFile(agent); string(b) != "user" {
 		t.Error("foreign agent overwritten")
 	}
+}
+
+func mustPath(t *testing.T, dir string, p ref.Plugin, v string) string {
+	t.Helper()
+	path, err := claude.PluginInstallPath(dir, p, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return path
 }

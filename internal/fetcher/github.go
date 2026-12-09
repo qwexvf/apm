@@ -21,17 +21,22 @@ import (
 // GitHub fetches plugin information and archives from GitHub.
 type GitHub struct {
 	client *github.Client
+	warn   io.Writer
 }
 
-// NewGitHub creates a GitHub client, using GITHUB_TOKEN if set.
-func NewGitHub() *GitHub {
+// NewGitHub creates a GitHub client, using GITHUB_TOKEN if set. Archive
+// entries refused during extraction are reported to warn (nil discards).
+func NewGitHub(warn io.Writer) *GitHub {
+	if warn == nil {
+		warn = io.Discard
+	}
 	token := os.Getenv("GITHUB_TOKEN")
 	var hc *http.Client
 	if token != "" {
 		ts := oauth2.StaticTokenSource(&oauth2.Token{AccessToken: token})
 		hc = oauth2.NewClient(context.Background(), ts)
 	}
-	return &GitHub{client: github.NewClient(hc)}
+	return &GitHub{client: github.NewClient(hc), warn: warn}
 }
 
 // ListTags returns all tag names for owner/repo.
@@ -73,8 +78,8 @@ func (g *GitHub) LatestCommitSHA(ctx context.Context, owner, repo string) (strin
 }
 
 // DownloadTarball downloads the tarball for owner/repo at ref and extracts it
-// into destDir. Entries that would land outside destDir are skipped with a
-// warning on stderr.
+// into destDir. Entries that would land outside destDir are skipped and
+// reported to the warn writer.
 func (g *GitHub) DownloadTarball(ctx context.Context, owner, repo, ref, destDir string) error {
 	url := fmt.Sprintf("https://api.github.com/repos/%s/%s/tarball/%s", owner, repo, ref)
 
@@ -99,7 +104,7 @@ func (g *GitHub) DownloadTarball(ctx context.Context, owner, repo, ref, destDir 
 
 	skipped, err := extractTarGz(resp.Body, destDir)
 	for _, s := range skipped {
-		fmt.Fprintf(os.Stderr, "  warning: %s/%s: skipped %s\n", owner, repo, s)
+		fmt.Fprintf(g.warn, "  warning: %s/%s: skipped %s\n", owner, repo, s)
 	}
 	if err != nil {
 		return fmt.Errorf("extract: %w", err)

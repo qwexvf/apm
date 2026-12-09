@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
+
+	"github.com/qwexvf/apm/internal/fsutil"
 )
 
 const registryFile = "plugins/installed_plugins.json"
@@ -124,22 +126,13 @@ func LoadRegistry(claudeDir string) (*Registry, error) {
 	return r, nil
 }
 
-// Save writes installed_plugins.json atomically.
+// Save writes installed_plugins.json.
 func (r *Registry) Save(claudeDir string) error {
-	path := filepath.Join(claudeDir, registryFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return fsutil.WriteAtomic(filepath.Join(claudeDir, registryFile), append(data, '\n'), 0644)
 }
 
 // Upsert adds or replaces the entry for a plugin in e's scope. Keys apm does

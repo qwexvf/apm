@@ -96,3 +96,12 @@ func LatestMatching(c string, versions []string) (string, error) {
 	}
 	return "", fmt.Errorf("no version matching %q", c)
 }
+
+// ShortSHA returns the first 12 characters of a commit SHA, the form apm
+// uses as a version for untagged commits.
+func ShortSHA(sha string) string {
+	if len(sha) > 12 {
+		return sha[:12]
+	}
+	return sha
+}

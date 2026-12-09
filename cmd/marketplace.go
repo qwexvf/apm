@@ -1,10 +1,11 @@
 package cmd
 
 import (
-	"context"
 	"fmt"
-	"os"
+	"io"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -15,252 +16,197 @@ import (
 	"github.com/qwexvf/apm/internal/claude"
 	"github.com/qwexvf/apm/internal/config"
 	mktpkg "github.com/qwexvf/apm/internal/marketplace"
+	"github.com/qwexvf/apm/internal/ref"
 )
 
-var marketplaceCmd = &cobra.Command{
-	Use:   "marketplace",
-	Short: "Manage plugin marketplaces",
+func (r *root) marketplaceCmd() *cobra.Command {
+	c := &cobra.Command{Use: "marketplace", Short: "Manage plugin marketplaces"}
+	c.AddCommand(r.marketplaceAddCmd(), r.marketplaceListCmd(), r.marketplaceUpdateCmd())
+	return c
 }
 
-var marketplaceAddCmd = &cobra.Command{
-	Use:   "add <id> <github:owner/repo>",
-	Short: "Register a new marketplace",
-	Args:  cobra.ExactArgs(2),
-	RunE: func(cmd *cobra.Command, args []string) error {
-		id := args[0]
-		rawSrc := args[1]
-
-		// parse "github:owner/repo" or plain "owner/repo"
-		repo := strings.TrimPrefix(rawSrc, "github:")
-		if !strings.Contains(repo, "/") {
-			return fmt.Errorf("invalid source %q: expected github:owner/repo", rawSrc)
-		}
-
-		dir := manifestDir()
-		m, err := config.LoadManifest(dir)
-		if err != nil {
-			m = config.NewManifest()
-			m.PluginManager.Scope = resolveScope()
-		}
-
-		isClaude := resolveTarget(m) == "claude"
-
-		if isClaude {
-			claudeDir := targetDir(m)
-			km, err := claude.LoadKnownMarketplaces(claudeDir)
+func (r *root) marketplaceAddCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "add <id> <github:owner/repo>",
+		Short: "Register a new marketplace",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, repo := args[0], strings.TrimPrefix(args[1], "github:")
+			if err := ref.Segment("marketplace", id); err != nil {
+				return err
+			}
+			if err := ref.Repo(repo); err != nil {
+				return err
+			}
+			a, err := r.open(cmd)
 			if err != nil {
 				return err
 			}
-
-			installLocation := filepath.Join(claude.MarketplaceCacheDir(claudeDir), id)
-			km.Add(id, repo, installLocation)
-			if err := km.Save(claudeDir); err != nil {
+			out := cmd.OutOrStdout()
+			if a.IsClaude() {
+				km, err := claude.LoadKnownMarketplaces(a.ToolDir)
+				if err != nil {
+					return err
+				}
+				location := filepath.Join(claude.MarketplaceCacheDir(a.ToolDir), id)
+				km.Add(id, repo, location)
+				if err := km.Save(a.ToolDir); err != nil {
+					return err
+				}
+				ctx, cancel := networkContext(cmd)
+				defer cancel()
+				fmt.Fprintf(out, "cloning %s from github.com/%s...\n", id, repo)
+				if _, err := mktpkg.New(id, repo, location).EnsureCloned(ctx); err != nil {
+					return err
+				}
+			}
+			a.Manifest.Marketplaces[id] = config.MarketplaceSource{Source: "github", Repo: repo}
+			if err := a.SaveManifest(); err != nil {
 				return err
 			}
-
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-			defer cancel()
-
-			idx := mktpkg.New(id, repo, installLocation)
-			fmt.Printf("cloning %s from github.com/%s...\n", id, repo)
-			if _, err := idx.EnsureCloned(ctx); err != nil {
-				return err
-			}
-		}
-
-		// always add to manifest
-		m.Marketplaces[id] = config.MarketplaceSource{Source: "github", Repo: repo}
-		if err := m.Save(dir); err != nil {
-			return err
-		}
-
-		fmt.Printf("✓ marketplace %q registered\n", id)
-		return nil
-	},
+			fmt.Fprintf(out, "✓ marketplace %q registered\n", id)
+			return nil
+		},
+	}
 }
 
-var marketplaceListCmd = &cobra.Command{
-	Use:   "list",
-	Short: "List registered marketplaces",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		dir := manifestDir()
-		m, err := config.LoadManifest(dir)
-		if err != nil {
-			m = config.NewManifest()
-			m.PluginManager.Scope = resolveScope()
-		}
-
-		isClaude := resolveTarget(m) == "claude"
-		var listed bool
-
-		if isClaude {
-			claudeDir := targetDir(m)
-			km, err := claude.LoadKnownMarketplaces(claudeDir)
+func (r *root) marketplaceListCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List registered marketplaces",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			a, err := r.open(cmd)
 			if err != nil {
 				return err
 			}
-
-			if len(km) > 0 {
-				w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-				fmt.Fprintln(w, "ID\tREPO\tLOCATION")
-				for id, rec := range km {
-					fmt.Fprintf(w, "%s\tgithub.com/%s\t%s\n", id, rec.Source.Repo, rec.InstallLocation)
+			out := cmd.OutOrStdout()
+			listed := false
+			if a.IsClaude() {
+				km, err := claude.LoadKnownMarketplaces(a.ToolDir)
+				if err != nil {
+					return err
+				}
+				if len(km) > 0 {
+					w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+					fmt.Fprintln(w, "ID\tREPO\tLOCATION")
+					for _, id := range slices.Sorted(maps.Keys(km)) {
+						fmt.Fprintf(w, "%s\tgithub.com/%s\t%s\n", id, km[id].Source.Repo, km[id].InstallLocation)
+					}
+					w.Flush()
+					listed = true
+				}
+			}
+			if ms := a.Manifest.Marketplaces; len(ms) > 0 {
+				if listed {
+					fmt.Fprintln(out)
+				}
+				w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+				fmt.Fprintln(w, "MANIFEST MARKETPLACES")
+				for _, id := range slices.Sorted(maps.Keys(ms)) {
+					fmt.Fprintf(w, "%s\tgithub.com/%s\n", id, ms[id].Repo)
 				}
 				w.Flush()
 				listed = true
 			}
-		}
-
-		if len(m.Marketplaces) > 0 {
-			if listed {
-				fmt.Println()
+			if !listed {
+				fmt.Fprintln(out, "no marketplaces registered")
 			}
-			w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-			fmt.Fprintln(w, "MANIFEST MARKETPLACES")
-			for id, ms := range m.Marketplaces {
-				fmt.Fprintf(w, "%s\tgithub.com/%s\n", id, ms.Repo)
-			}
-			w.Flush()
-			listed = true
-		}
-
-		if !listed {
-			fmt.Println("no marketplaces registered")
-		}
-		return nil
-	},
+			return nil
+		},
+	}
 }
 
-var marketplaceUpdateCmd = &cobra.Command{
-	Use:   "update [id]",
-	Short: "Pull latest marketplace indexes",
-	RunE: func(cmd *cobra.Command, args []string) error {
-		dir := manifestDir()
-		m, err := config.LoadManifest(dir)
-		if err != nil {
-			m = config.NewManifest()
-			m.PluginManager.Scope = resolveScope()
-		}
-
-		if err := requireClaude(m, "marketplaces"); err != nil {
-			return err
-		}
-
-		claudeDir := targetDir(m)
-		km, err := claude.LoadKnownMarketplaces(claudeDir)
-		if err != nil {
-			return err
-		}
-
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-		defer cancel()
-
-		type result struct {
-			id        string
-			localPath string
-			oldSHA    string
-			newSHA    string
-			cloned    bool
-			err       error
-		}
-
-		mktplaceDir := claude.MarketplaceCacheDir(claudeDir)
-
-		// collect targets
-		type target struct {
-			id        string
-			localPath string
-			repo      string
-		}
-		var targets []target
-		for id, rec := range km {
-			if len(args) > 0 && args[0] != id {
-				continue
+func (r *root) marketplaceUpdateCmd() *cobra.Command {
+	return &cobra.Command{
+		Use:   "update [id]",
+		Short: "Pull latest marketplace indexes",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			a, err := r.open(cmd)
+			if err != nil {
+				return err
 			}
-			localPath := rec.InstallLocation
-			if localPath == "" {
-				localPath = filepath.Join(mktplaceDir, id)
+			if err := a.RequireClaude("marketplaces"); err != nil {
+				return err
 			}
-			targets = append(targets, target{id: id, localPath: localPath, repo: rec.Source.Repo})
-		}
+			km, err := claude.LoadKnownMarketplaces(a.ToolDir)
+			if err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
 
-		if len(targets) == 0 {
-			fmt.Println("no marketplaces to update")
-			return km.Save(claudeDir)
-		}
+			type result struct {
+				id  string
+				res *mktpkg.UpdateResult
+				err error
+			}
+			var ids []string
+			for _, id := range slices.Sorted(maps.Keys(km)) {
+				if len(args) == 0 || args[0] == id {
+					ids = append(ids, id)
+				}
+			}
+			if len(ids) == 0 {
+				fmt.Fprintln(out, "no marketplaces to update")
+				return nil
+			}
 
-		// spinner while updates run in parallel
-		results := make(chan result, len(targets))
-		var wg sync.WaitGroup
-		for _, t := range targets {
-			wg.Add(1)
-			go func(t target) {
-				defer wg.Done()
-				idx := mktpkg.New(t.id, t.repo, t.localPath)
-				ur, err := idx.EnsureCloned(ctx)
-				if err != nil {
-					results <- result{id: t.id, localPath: t.localPath, err: err}
-					return
+			ctx, cancel := networkContext(cmd)
+			defer cancel()
+			results := make([]result, len(ids))
+			var wg sync.WaitGroup
+			for i, id := range ids {
+				location := km[id].InstallLocation
+				if location == "" {
+					location = filepath.Join(claude.MarketplaceCacheDir(a.ToolDir), id)
 				}
-				results <- result{
-					id:        t.id,
-					localPath: ur.LocalPath,
-					oldSHA:    ur.OldSHA,
-					newSHA:    ur.NewSHA,
-					cloned:    ur.Cloned,
-				}
-			}(t)
-		}
-		go func() {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					res, err := mktpkg.New(id, km[id].Source.Repo, location).EnsureCloned(ctx)
+					results[i] = result{id: id, res: res, err: err}
+				}()
+			}
+			stop := spinner(out, "updating marketplaces...")
 			wg.Wait()
-			close(results)
-		}()
+			stop()
 
-		spinner := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
-		spinDone := make(chan struct{})
-		go func() {
-			i := 0
-			for {
-				select {
-				case <-spinDone:
-					fmt.Print("\r\033[K")
-					return
-				case <-time.After(80 * time.Millisecond):
-					fmt.Printf("\r%s updating marketplaces...", spinner[i%len(spinner)])
-					i++
+			for _, r := range results {
+				switch {
+				case r.err != nil:
+					fmt.Fprintf(out, "  ✗ %s: %v\n", r.id, r.err)
+				case r.res.Cloned:
+					fmt.Fprintf(out, "  ✓ %s  cloned %s  %s\n", r.id, r.res.NewSHA, r.res.LocalPath)
+				case r.res.OldSHA != "" && r.res.OldSHA != r.res.NewSHA:
+					fmt.Fprintf(out, "  ✓ %s  %s → %s  %s\n", r.id, r.res.OldSHA, r.res.NewSHA, r.res.LocalPath)
+				default:
+					fmt.Fprintf(out, "  ✓ %s  up to date (%s)  %s\n", r.id, r.res.NewSHA, r.res.LocalPath)
 				}
 			}
-		}()
-
-		var mu sync.Mutex
-		var collected []result
-		for r := range results {
-			mu.Lock()
-			collected = append(collected, r)
-			mu.Unlock()
-		}
-
-		close(spinDone)
-		time.Sleep(90 * time.Millisecond) // let spinner goroutine clear the line
-
-		for _, r := range collected {
-			if r.err != nil {
-				fmt.Printf("  ✗ %s: %v\n", r.id, r.err)
-				continue
-			}
-			if r.cloned {
-				fmt.Printf("  ✓ %s  cloned %s  %s\n", r.id, r.newSHA, r.localPath)
-			} else if r.oldSHA != r.newSHA && r.oldSHA != "" {
-				fmt.Printf("  ✓ %s  %s → %s  %s\n", r.id, r.oldSHA, r.newSHA, r.localPath)
-			} else {
-				fmt.Printf("  ✓ %s  up to date (%s)  %s\n", r.id, r.newSHA, r.localPath)
-			}
-		}
-
-		return km.Save(claudeDir)
-	},
+			return km.Save(a.ToolDir)
+		},
+	}
 }
 
-func init() {
-	marketplaceCmd.AddCommand(marketplaceAddCmd, marketplaceListCmd, marketplaceUpdateCmd)
+// spinner animates msg until the returned stop is called; stop clears the
+// line before returning.
+func spinner(out io.Writer, msg string) (stop func()) {
+	frames := []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
+	done, cleared := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(cleared)
+		t := time.NewTicker(80 * time.Millisecond)
+		defer t.Stop()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				fmt.Fprint(out, "\r\033[K")
+				return
+			case <-t.C:
+				fmt.Fprintf(out, "\r%s %s", frames[i%len(frames)], msg)
+			}
+		}
+	}()
+	return func() { close(done); <-cleared }
 }

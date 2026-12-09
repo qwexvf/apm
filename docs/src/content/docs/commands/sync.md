@@ -23,11 +23,11 @@ apm sync
 ## What it does
 
 For each entry in `apm.lock`:
-1. Checks that the `install_path` exists on disk
+1. Checks that the plugin's cache folder (`plugins/cache/<marketplace>/<name>/<version>`) exists on disk
 2. Writes the entry to `installed_plugins.json`
 3. Sets `enabledPlugins[id] = true` in `settings.json`
 
-If an `install_path` is missing, it prints a warning and skips that plugin — run `apm install` to re-download those.
+If a plugin is not on disk, it prints a warning and skips it; run `apm install` to download it. Locked skills are checked the same way.
 
 > [!TIP]
 > `apm sync` is a repair tool, not a substitute for `apm install`. Use `install` when you need the files; use `sync` when the files exist but Claude Code doesn't know about them.

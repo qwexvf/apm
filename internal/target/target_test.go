@@ -5,46 +5,35 @@ import (
 	"testing"
 )
 
-func TestValid(t *testing.T) {
-	if !Valid(Claude) || !Valid(OpenCode) {
-		t.Error("expected claude and opencode to be valid")
+func TestParse(t *testing.T) {
+	if tl, err := ParseTool("opencode"); err != nil || tl != OpenCode {
+		t.Errorf("ParseTool: %q %v", tl, err)
 	}
-	if Valid("cursor") || Valid("") {
-		t.Error("expected unknown targets to be invalid")
+	if _, err := ParseTool("cursor"); err == nil {
+		t.Error("unknown tool accepted")
 	}
-}
-
-func TestDir_ClaudeUser(t *testing.T) {
-	t.Setenv("HOME", "/h")
-	if got := Dir(Claude, "user"); got != filepath.Join("/h", ".claude") {
-		t.Errorf("got %q", got)
+	if s, err := ParseScope(""); err != nil || s != User {
+		t.Errorf("empty scope: %q %v", s, err)
 	}
-}
-
-func TestDir_OpenCodeUser(t *testing.T) {
-	t.Setenv("HOME", "/h")
-	t.Setenv("XDG_CONFIG_HOME", "/h/.config")
-	if got := Dir(OpenCode, "user"); got != filepath.Join("/h", ".config", "opencode") {
-		t.Errorf("got %q", got)
+	if _, err := ParseScope("global"); err == nil {
+		t.Error("unknown scope accepted")
 	}
 }
 
-func TestDir_LocalScope(t *testing.T) {
-	for _, tc := range []struct{ target, want string }{
-		{Claude, ".claude"},
-		{OpenCode, ".opencode"},
+func TestDir(t *testing.T) {
+	e := Env{Home: "/h", ConfigDir: "/h/.cfg", Cwd: "/p"}
+	for _, c := range []struct {
+		t    Tool
+		s    Scope
+		want string
+	}{
+		{Claude, User, "/h/.claude"},
+		{OpenCode, User, "/h/.cfg/opencode"},
+		{Claude, Local, "/p/.claude"},
+		{OpenCode, Local, "/p/.opencode"},
 	} {
-		got := Dir(tc.target, "local")
-		if filepath.Base(got) != tc.want {
-			t.Errorf("Dir(%q, local) = %q, want base %q", tc.target, got, tc.want)
+		if got := e.Dir(c.t, c.s); got != filepath.FromSlash(c.want) {
+			t.Errorf("Dir(%s, %s) = %q, want %q", c.t, c.s, got, c.want)
 		}
-	}
-}
-
-func TestSkillInstallPath(t *testing.T) {
-	got := SkillInstallPath("/cfg", "frontend")
-	want := filepath.Join("/cfg", "skills", "frontend")
-	if got != want {
-		t.Errorf("got %q want %q", got, want)
 	}
 }

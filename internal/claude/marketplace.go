@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/qwexvf/apm/internal/fsutil"
 )
 
 const marketplaceFile = "plugins/known_marketplaces.json"
@@ -17,6 +19,27 @@ type MarketplaceRecord struct {
 	Source          MarketplaceRecordSource `json:"source"`
 	InstallLocation string                  `json:"installLocation"`
 	LastUpdated     string                  `json:"lastUpdated"`
+	extra           map[string]json.RawMessage
+}
+
+type marketplaceRecordJSON MarketplaceRecord
+
+func (m *MarketplaceRecord) UnmarshalJSON(data []byte) error {
+	var known marketplaceRecordJSON
+	if err := json.Unmarshal(data, &known); err != nil {
+		return err
+	}
+	extra, err := unknownKeys(data, "source", "installLocation", "lastUpdated")
+	if err != nil {
+		return err
+	}
+	*m = MarketplaceRecord(known)
+	m.extra = extra
+	return nil
+}
+
+func (m MarketplaceRecord) MarshalJSON() ([]byte, error) {
+	return withExtra(marketplaceRecordJSON(m), m.extra)
 }
 
 type MarketplaceRecordSource struct {
@@ -41,7 +64,7 @@ func LoadKnownMarketplaces(claudeDir string) (KnownMarketplaces, error) {
 	return m, nil
 }
 
-// Save writes known_marketplaces.json atomically.
+// Save writes known_marketplaces.json.
 func (km KnownMarketplaces) Save(claudeDir string) error {
 	// ensure all records have lastUpdated before writing
 	now := time.Now().UTC().Format(time.RFC3339)
@@ -51,20 +74,11 @@ func (km KnownMarketplaces) Save(claudeDir string) error {
 			km[id] = rec
 		}
 	}
-	path := filepath.Join(claudeDir, marketplaceFile)
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
-		return err
-	}
 	data, err := json.MarshalIndent(km, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return fsutil.WriteAtomic(filepath.Join(claudeDir, marketplaceFile), append(data, '\n'), 0644)
 }
 
 // Add registers a marketplace.

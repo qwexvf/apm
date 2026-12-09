@@ -1,50 +1,37 @@
 package config
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
-func TestLockUpsertGet(t *testing.T) {
-	l := NewLock()
-	l.Upsert(LockedPlugin{ID: "figma@claude-plugins-official", Version: "2.1.30", CommitSHA: "abc123"})
+func TestEntriesUpsertGetRemove(t *testing.T) {
+	var e Entries
+	e.Upsert(Locked{ID: "figma@official", Version: "2.1.30"})
+	e.Upsert(Locked{ID: "c@d"})
+	e.Upsert(Locked{ID: "figma@official", Version: "2.2.0"})
 
-	p := l.Get("figma@claude-plugins-official")
-	if p == nil || p.Version != "2.1.30" {
-		t.Fatal("Get failed")
+	if got := e.Get("figma@official"); got == nil || got.Version != "2.2.0" {
+		t.Fatalf("Get after update = %+v", got)
 	}
-
-	// update
-	l.Upsert(LockedPlugin{ID: "figma@claude-plugins-official", Version: "2.2.0", CommitSHA: "def456"})
-	if l.Get("figma@claude-plugins-official").Version != "2.2.0" {
-		t.Error("Upsert did not update")
+	if len(e) != 2 {
+		t.Errorf("Upsert created duplicate: %+v", e)
 	}
-	if len(l.Plugins) != 1 {
-		t.Error("Upsert created duplicate")
+	if !e.Remove("figma@official") || e.Get("figma@official") != nil || e.Get("c@d") == nil {
+		t.Errorf("Remove: %+v", e)
 	}
-}
-
-func TestLockRemove(t *testing.T) {
-	l := NewLock()
-	l.Upsert(LockedPlugin{ID: "a@b"})
-	l.Upsert(LockedPlugin{ID: "c@d"})
-	l.Remove("a@b")
-	if l.Get("a@b") != nil {
-		t.Error("Remove did not delete")
-	}
-	if l.Get("c@d") == nil {
-		t.Error("Remove deleted wrong entry")
+	if e.Remove("not-there") {
+		t.Error("Remove reported a missing id")
 	}
 }
 
 func TestLockSaveLoad(t *testing.T) {
 	dir := t.TempDir()
 	l := NewLock()
-	l.Upsert(LockedPlugin{
-		ID:          "caveman@caveman",
-		Version:     "ef6050c5e184",
-		CommitSHA:   "ef6050c5e1848b6880ff47c32ade1a608a64f85e",
-		ResolvedURL: "https://github.com/JuliusBrussee/caveman",
-		InstallPath: "/tmp/caveman",
-		Integrity:   "sha256:abc",
-	})
+	l.Plugins.Upsert(Locked{ID: "caveman@caveman", Version: "v1", CommitSHA: "ef60", Integrity: "tree-sha256:abc"})
+	l.Skills.Upsert(Locked{ID: "graphify@qwexvf/dotfiles:.claude/skills/graphify", Version: "main", CommitSHA: "ef60"})
 	if err := l.Save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -52,83 +39,69 @@ func TestLockSaveLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := l2.Get("caveman@caveman")
-	if p == nil || p.CommitSHA != "ef6050c5e1848b6880ff47c32ade1a608a64f85e" {
-		t.Error("lock did not round-trip")
+	if p := l2.Plugins.Get("caveman@caveman"); p == nil || p.Integrity != "tree-sha256:abc" {
+		t.Errorf("plugin did not round-trip: %+v", p)
+	}
+	if s := l2.Skills.Get("graphify@qwexvf/dotfiles:.claude/skills/graphify"); s == nil || s.CommitSHA != "ef60" {
+		t.Errorf("skill did not round-trip: %+v", s)
 	}
 }
 
-func TestLoadLock_missingFile(t *testing.T) {
-	l, err := LoadLock(t.TempDir())
-	if err != nil {
-		t.Fatalf("expected empty lock for missing file, got: %v", err)
-	}
-	if len(l.Plugins) != 0 {
-		t.Error("expected empty plugins")
-	}
-}
-
-func TestLockSkillUpsertGet(t *testing.T) {
-	l := NewLock()
-	id := "frontend-design@vercel-labs/skills:skills/frontend-design"
-	l.UpsertSkill(LockedSkill{ID: id, Version: "1.0.0", CommitSHA: "abc"})
-
-	s := l.GetSkill(id)
-	if s == nil || s.Version != "1.0.0" {
-		t.Fatal("GetSkill failed")
-	}
-
-	// update should not duplicate
-	l.UpsertSkill(LockedSkill{ID: id, Version: "1.1.0", CommitSHA: "def"})
-	if l.GetSkill(id).Version != "1.1.0" {
-		t.Error("UpsertSkill did not update")
-	}
-	if len(l.Skills) != 1 {
-		t.Error("UpsertSkill created duplicate")
-	}
-}
-
-func TestLockSkillRemove(t *testing.T) {
-	l := NewLock()
-	l.UpsertSkill(LockedSkill{ID: "a@x/y"})
-	l.UpsertSkill(LockedSkill{ID: "b@x/z"})
-	if !l.RemoveSkill("a@x/y") {
-		t.Error("RemoveSkill returned false for present id")
-	}
-	if l.GetSkill("a@x/y") != nil {
-		t.Error("RemoveSkill did not delete")
-	}
-	if l.GetSkill("b@x/z") == nil {
-		t.Error("RemoveSkill deleted wrong entry")
-	}
-	if l.RemoveSkill("not-there") {
-		t.Error("RemoveSkill returned true for missing id")
-	}
-}
-
-func TestLockSkillSaveLoad(t *testing.T) {
+func TestLockSave_SortedAndStable(t *testing.T) {
 	dir := t.TempDir()
-	l := NewLock()
-	l.UpsertSkill(LockedSkill{
-		ID:          "graphify@qwexvf/dotfiles:.claude/skills/graphify",
-		Version:     "main",
-		CommitSHA:   "ef6050c5e1848b6880ff47c32ade1a608a64f85e",
-		ResolvedURL: "https://github.com/qwexvf/dotfiles",
-		InstallPath: "/tmp/.claude/skills/graphify",
-		Integrity:   "sha256:abc",
-	})
-	if err := l.Save(dir); err != nil {
+	write := func(ids ...string) string {
+		l := NewLock()
+		for _, id := range ids {
+			l.Plugins.Upsert(Locked{ID: id})
+		}
+		if err := l.Save(dir); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := os.ReadFile(filepath.Join(dir, LockFile))
+		return string(b)
+	}
+	a := write("z@m", "a@m", "k@m")
+	b := write("k@m", "z@m", "a@m")
+	if a != b {
+		t.Errorf("same entries, different files:\n%s\n---\n%s", a, b)
+	}
+	if strings.Index(a, `"a@m"`) > strings.Index(a, `"z@m"`) {
+		t.Errorf("entries not sorted:\n%s", a)
+	}
+}
+
+func TestLoadLock_DropsLegacyInstallPath(t *testing.T) {
+	dir := t.TempDir()
+	legacy := `[[plugin]]
+  id = "caveman@caveman"
+  version = "v1.9.1"
+  commit_sha = "0d95"
+  resolved_url = "https://github.com/juliusbrussee/caveman"
+  install_path = "/home/someone/.claude/plugins/cache/caveman/caveman/v1.9.1"
+  integrity = "sha256:147d"
+`
+	if err := os.WriteFile(filepath.Join(dir, LockFile), []byte(legacy), 0644); err != nil {
 		t.Fatal(err)
 	}
-	l2, err := LoadLock(dir)
+	l, err := LoadLock(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := l2.GetSkill("graphify@qwexvf/dotfiles:.claude/skills/graphify")
-	if s == nil || s.CommitSHA != "ef6050c5e1848b6880ff47c32ade1a608a64f85e" {
-		t.Error("skill lock did not round-trip")
+	if p := l.Plugins.Get("caveman@caveman"); p == nil || p.Version != "v1.9.1" {
+		t.Fatalf("legacy lock not read: %+v", l)
 	}
-	if s.InstallPath != "/tmp/.claude/skills/graphify" {
-		t.Error("InstallPath did not round-trip")
+	if err := l.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(filepath.Join(dir, LockFile))
+	if strings.Contains(string(b), "install_path") {
+		t.Errorf("install_path kept:\n%s", b)
+	}
+}
+
+func TestLoadLock_MissingFile(t *testing.T) {
+	l, err := LoadLock(t.TempDir())
+	if err != nil || len(l.Plugins) != 0 {
+		t.Fatalf("missing file: %+v, %v", l, err)
 	}
 }

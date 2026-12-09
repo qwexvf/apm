@@ -78,3 +78,58 @@ func TestLoadSettings_extraKnownMarketplacesObject(t *testing.T) {
 		t.Fatalf("should not fail on object-shaped extraKnownMarketplaces: %v", err)
 	}
 }
+
+func TestSettingsSave_OnlyTouchesEnabledPlugins(t *testing.T) {
+	cases := map[string]struct{ in, want string }{
+		"replace": {
+			in:   "{\n    \"zeta\": 1,   \"model\":\"sonnet\",\n  \"enabledPlugins\": {\"a@m\": true},\n  \"env\": {\"B\": \"2\", \"A\": \"1\"}\n}\n",
+			want: "{\n    \"zeta\": 1,   \"model\":\"sonnet\",\n  \"enabledPlugins\": {\n    \"a@m\": true,\n    \"b@m\": true\n  },\n  \"env\": {\"B\": \"2\", \"A\": \"1\"}\n}\n",
+		},
+		"append": {
+			in:   "{\n  \"zeta\": 1,\n  \"env\": {\"B\": \"2\"}\n}\n",
+			want: "{\n  \"zeta\": 1,\n  \"env\": {\"B\": \"2\"},\n  \"enabledPlugins\": {\n    \"a@m\": true,\n    \"b@m\": true\n  }\n}\n",
+		},
+		"empty object": {
+			in:   "{}\n",
+			want: "{\n  \"enabledPlugins\": {\n    \"a@m\": true,\n    \"b@m\": true\n  }\n}\n",
+		},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "settings.json")
+			os.WriteFile(path, []byte(c.in), 0644)
+			s, err := LoadSettings(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.EnablePlugin("a@m", true)
+			s.EnablePlugin("b@m", true)
+			if err := s.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+			got, _ := os.ReadFile(path)
+			if string(got) != c.want {
+				t.Errorf("got:\n%s\nwant:\n%s", got, c.want)
+			}
+			if !json.Valid(got) {
+				t.Error("result is not valid JSON")
+			}
+		})
+	}
+}
+
+func TestSettingsSave_UnchangedDoesNotWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	in := "{ \"enabledPlugins\": {\"a@m\": true} }"
+	os.WriteFile(path, []byte(in), 0644)
+	s, _ := LoadSettings(dir)
+	s.EnablePlugin("a@m", true)
+	if err := s.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != in {
+		t.Errorf("unchanged settings rewritten: %q", got)
+	}
+}
